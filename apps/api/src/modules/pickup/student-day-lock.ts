@@ -27,22 +27,25 @@ export async function assertCurrentClass(
   classId: string,
   ids: string[],
 ) {
-  if (!ids.length) return;
-  const rows = await tx.$queryRaw<{ id: string }[]>`
-    SELECT s."id" FROM "Student" s JOIN "Class" c ON c."id" = s."classId"
+  if (!ids.length) throw new ConflictException("请选择当前班级的学生");
+  const rows = await tx.$queryRaw<{ id: string; campusId: string }[]>`
+    SELECT s."id", c."campusId" FROM "Student" s JOIN "Class" c ON c."id" = s."classId"
     WHERE s."classId" = ${classId} AND c."teacherId" = ${teacherId}
       AND s."status" = 'active' AND s."id" IN (${Prisma.join(ids)})
     ORDER BY s."id" FOR SHARE OF s, c
   `;
-  if (rows.length !== ids.length) {
+  if (rows.length !== ids.length || !rows[0]?.campusId) {
     throw new ConflictException("带班关系或学生名单已变化，请刷新后重新核对");
   }
+  return rows[0].campusId;
 }
 
+// Use the campus of the locked current class. A same-campus transfer changes
+// the roster, but the original arrival remains the only one for the day.
 export async function inCareIds(
   tx: Prisma.TransactionClient,
   studentIds: string[],
-  classId: string,
+  campusId: string,
   serviceDate: Date,
   at: Date,
 ) {
@@ -52,14 +55,14 @@ export async function inCareIds(
       serviceDate,
       type: { in: ["arrived_at_center", "left_center"] },
     },
-    select: { studentId: true, classId: true, type: true, happenedAt: true },
+    select: { studentId: true, campusId: true, type: true, happenedAt: true },
   });
   const present = new Set(
     events
       .filter(
         (e) =>
           e.type === "arrived_at_center" &&
-          e.classId === classId &&
+          e.campusId === campusId &&
           e.happenedAt <= at,
       )
       .map((e) => e.studentId),

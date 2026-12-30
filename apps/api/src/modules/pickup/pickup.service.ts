@@ -412,10 +412,10 @@ export class PickupService {
           !previous.some(
             (item) =>
               item.type === PickupEventType.arrived_at_center &&
-              item.classId === student.classId,
+              item.campusId === student.class.campusId,
           )
         ) {
-          throw new BadRequestException("学生尚未在本班登记到店，不能办理离店");
+          throw new BadRequestException("学生尚未在本校区登记到店，不能办理离店");
         }
         const handoff = await this.resolveHandoff(tx, studentId, dto);
         const happenedAt = new Date();

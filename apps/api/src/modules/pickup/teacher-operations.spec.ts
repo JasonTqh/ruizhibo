@@ -17,6 +17,7 @@ import { PickupService } from "./pickup.service";
 
 const teacherId = "teacher";
 const classId = "class";
+const campusId = "campus";
 const serviceDate = chinaBusinessDate();
 const date = businessDateKey(serviceDate);
 const context = { classId, date, operationId: "leave_20261202_001" };
@@ -26,10 +27,18 @@ const checkout = {
   pickupPersonType: "guardian",
   pickupPersonId: "guardian",
 } as const;
-const student = { id: "student", classId, class: { campusId: "campus" } };
-const arrival = (studentId: string) => ({
+const student = { id: "student", classId, class: { campusId } };
+type PickupEvent = {
+  studentId: string;
+  classId: string;
+  campusId?: string;
+  type: string;
+  happenedAt: Date;
+};
+const arrival = (studentId: string): PickupEvent => ({
   studentId,
   classId,
+  campusId,
   type: "arrived_at_center",
   happenedAt: new Date(0),
 });
@@ -60,7 +69,7 @@ function checkoutFixture() {
   const attendance: unknown[] = [];
   let authorized = true;
   const store = fixture({
-    $queryRaw: async () => [student],
+    $queryRaw: async () => [{ id: student.id, campusId }],
     student: {
       findFirst: async ({
         where,
@@ -86,7 +95,10 @@ function checkoutFixture() {
       },
     },
     pickupRecord: {
-      findMany: async () => facts,
+      findMany: async ({ where }: { where: { serviceDate: Date } }) => {
+        assert.deepEqual(where.serviceDate, serviceDate);
+        return facts;
+      },
       create: async ({ data }: { data: object }) => {
         const record = {
           ...data,
@@ -197,7 +209,41 @@ test("checkout rejects missing authority, stale context, invalid dates and inacc
   assert.equal(facts.length, 1);
 });
 
-function workflowFixture(ids: string[], events: ReturnType<typeof arrival>[]) {
+test("after a same-campus transfer only the current class can check out the student", async () => {
+  const { pickup, facts, attendance, auditEntries } = checkoutFixture();
+  facts[0].classId = "previous";
+  await assert.rejects(
+    pickup.leftCenter(teacherId, student.id, {
+      ...checkout,
+      classId: "previous",
+    }),
+    ConflictException,
+  );
+  const { data } = await pickup.leftCenter(teacherId, student.id, checkout);
+  assert.equal(data.classId, classId);
+  assert.equal(data.campusId, campusId);
+  assert.equal(facts[0].classId, "previous");
+  assert.equal(facts.length, 2);
+  assert.equal(attendance.length, 1);
+  assert.equal(auditEntries.length, 1);
+});
+
+test("checkout requires evidence of arrival at the current campus", async () => {
+  for (const previousCampus of [undefined, "other-campus"]) {
+    const { pickup, facts, attendance, auditEntries } = checkoutFixture();
+    facts[0].classId = "previous";
+    facts[0].campusId = previousCampus;
+    await assert.rejects(
+      pickup.leftCenter(teacherId, student.id, checkout),
+      BadRequestException,
+    );
+    assert.equal(facts.length, 1);
+    assert.deepEqual(attendance, []);
+    assert.deepEqual(auditEntries, []);
+  }
+});
+
+function workflowFixture(ids: string[], events: PickupEvent[]) {
   const rows = ids.map((id) => ({ id, classId }));
   const completed: string[] = [];
   const absent: string[] = [];
@@ -223,7 +269,10 @@ function workflowFixture(ids: string[], events: ReturnType<typeof arrival>[]) {
   };
   let followUp: object | null = null;
   const store = fixture({
-    $queryRaw: async () => rows,
+    $queryRaw: async () =>
+      rows
+        .filter((row) => row.classId === session.classId)
+        .map(({ id }) => ({ id, campusId })),
     workflowSession: {
       findUnique: async () => session,
       findMany: async () => [],
@@ -233,7 +282,12 @@ function workflowFixture(ids: string[], events: ReturnType<typeof arrival>[]) {
       update: async ({ data }: { data: object }) => data,
     },
     student: { findMany: async () => rows, findFirst: async () => rows[0] },
-    pickupRecord: { findMany: async () => events },
+    pickupRecord: {
+      findMany: async ({ where }: { where: { serviceDate: Date } }) => {
+        assert.deepEqual(where.serviceDate, serviceDate);
+        return events;
+      },
+    },
     attendanceEvent: {
       findMany: async () => absent.map((studentId) => ({ studentId })),
     },
@@ -271,13 +325,38 @@ function workflowFixture(ids: string[], events: ReturnType<typeof arrival>[]) {
   return { ...store, completed, absent, original, session };
 }
 
-test("on-site batch locks and checks arrival, class, departure and absence before writing", async () => {
+test("same-campus arrival follows the student to the current class for on-site batches", async () => {
+  const studentIds = ["a", "b"];
+  const { workflow, session, completed, auditEntries } = workflowFixture(
+    studentIds,
+    [arrival("a"), { ...arrival("b"), classId: "previous" }],
+  );
+  const submit = () =>
+    workflow.batchComplete(teacherId, "session", "step", { studentIds });
+  session.classId = "previous";
+  await assert.rejects(submit(), ConflictException);
+  assert.deepEqual(completed, []);
+  assert.deepEqual(auditEntries, []);
+  session.classId = classId;
+  await submit();
+  assert.deepEqual(completed, studentIds);
+  assert.equal(auditEntries.length, 1);
+});
+
+test("on-site batch locks and checks arrival, campus, departure and absence before writing", async () => {
   assert.equal(requiresInCare({ stepKey: "arrive" }), false);
   assert.equal(requiresInCare({ stepKey: "custom-meal" }), true);
   const ids = ["a", "b"];
   for (const events of [
     [arrival("a")],
-    [arrival("a"), { ...arrival("b"), classId: "previous" }],
+    [
+      arrival("a"),
+      { ...arrival("b"), classId: "previous", campusId: undefined },
+    ],
+    [
+      arrival("a"),
+      { ...arrival("b"), classId: "previous", campusId: "other-campus" },
+    ],
     [...ids.map(arrival), { ...arrival("b"), type: "left_center" }],
     [
       arrival("a"),
@@ -359,7 +438,7 @@ function careFixture(ids: string[]) {
   const events = ids.map(arrival);
   const absent: string[] = [];
   const created: string[] = [];
-  const locked = [...rows];
+  const locked = rows.map(({ id }) => ({ id, campusId }));
   const store = fixture({
     $queryRaw: async () => locked,
     class: { findFirst: async () => ({ id: classId }) },
@@ -404,6 +483,21 @@ test("rest and dinner fill sixteen gaps only; a repeat preserves all eighteen re
     assert.deepEqual(created, studentIds.slice(2));
   }
 });
+test("batch care accepts a previous class arrival only on the current campus", async () => {
+  const studentIds = ["a", "b"];
+  const { care, events, created, auditEntries } = careFixture(studentIds);
+  const save = () => care.batchWater(teacherId, { classId, date, studentIds });
+  events[1].classId = "previous";
+  events[1].campusId = "other-campus";
+  await assert.rejects(save(), ConflictException);
+  assert.deepEqual(created, []);
+  assert.deepEqual(auditEntries, []);
+  events[1].campusId = campusId;
+  await save();
+  assert.deepEqual(created, studentIds);
+  assert.equal(auditEntries.length, 1);
+});
+
 test("care is atomic when a student leaves, transfers, is absent or the day changes", async () => {
   const studentIds = ["a", "b"];
   const { care, created, events, absent, locked } = careFixture(studentIds);

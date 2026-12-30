@@ -695,7 +695,7 @@ export class CareService {
       throw new NotFoundException("部分学生不存在、不在当前班级或已停用");
     }
     await lockStudentDay(tx, studentIds, serviceDate);
-    await assertCurrentClass(tx, teacherId, classId, studentIds);
+    const campusId = await assertCurrentClass(tx, teacherId, classId, studentIds);
     const [absences, present] = await Promise.all([
       tx.attendanceEvent.findMany({
         where: {
@@ -705,7 +705,7 @@ export class CareService {
         },
         select: { studentId: true },
       }),
-      inCareIds(tx, studentIds, classId, serviceDate, happenedAt),
+      inCareIds(tx, studentIds, campusId, serviceDate, happenedAt),
     ]);
     if (absences.length) {
       throw new ConflictException(

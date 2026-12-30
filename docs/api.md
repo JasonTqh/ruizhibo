@@ -317,7 +317,7 @@ Content-Type: application/json
 
 - `photoUrls` 最多包含 3 张图片。
 - 当步骤的 `requirePhoto` 为 `true` 时，未提供照片会返回 `400`，不会写入打卡结果。
-- 旧 `/check` 沿用批量处理逻辑，只完成符合环节条件的在读、未请假、待处理学生。步骤中的 `requiresInCare` 为真时须已在本班到店且尚未离店。接送、在途和离校等有独立状态的环节不要求在店，自定义步骤默认要求在店。
+- 旧 `/check` 沿用批量处理逻辑，只完成符合环节条件的在读、未请假、待处理学生。步骤中的 `requiresInCare` 为真时须属于当前班级，已在本校区到店且尚未离店。接送、在途和离校等有独立状态的环节不要求在店，自定义步骤默认要求在店。
 - `POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/follow-up` 接收 1–500 字的 `result`。每条异常仅能追加一次处理结果。原始异常保留，`followUp` 另列处理结果、时间和经办人，`studentSummary.pendingFollowUps` 独立于环节完成状态计数。
 - `POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/confirm-arrival` 仅供当日带班教师当面核实后使用。学生须在本班在读，已由教师接到、仍在途、未缺勤，且有 `arrive` 环节异常。今日流程的学生项另含 `isAbsent`，用于识别接到后登记的缺勤。
 - 尚无跟进时提交 `{"result":"已核实学生到店"}`，跟进结果必填且至多 500 字。已有跟进时只提交 `{}`，保留原结果、时间与经办人。新增跟进、教师接送到店、关联考勤与审计在同一事务内办理。成功返回 `data.followUp` 和 `data.arrival`。不会替学生完成其他环节。
@@ -500,6 +500,8 @@ Authorization: Bearer <teacher-token>
 回执不明时，先调用 `GET /api/teacher/pickup/students/:studentId/checkout-result?operationId=…&classId=…&date=YYYY-MM-DD`。返回的 `status` 为 `confirmed` 表示本次已记账，`other` 表示另一次交接已记账，`missing` 表示尚无记录。前两种附带 `record`。查询失败时继续锁定提交，明确未写入后再刷新名单并手选接送人。
 
 正常离店必须选择当前有效且已授权的监护人或非账号型授权接送人。
+
+同一校区内当日转班后，新班教师刷新名单即可沿用当天在本校区的到店记录办理离店、现场批量打卡和批量照护。原到店记录保留原班级与经办人，离店记录写入当前班级和实际经办人。原班级名单、原任教师权限和其他校区的到店记录均不能用于办理。
 
 ```json
 {

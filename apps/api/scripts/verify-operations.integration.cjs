@@ -533,6 +533,39 @@ async function checkout() {
     "11: concurrent retries share one receipt, attendance and audit; stale batch after departure rejected",
   );
 }
+async function transferAfterArrival() {
+  // Use a student who arrived in the original class and has not checked out.
+  const id = untouched;
+  const guardian = await db.studentGuardian.create({
+    data: { studentId: id, parentId, relation: "mother", canPickup: true },
+  });
+  await db.class.create({
+    data: { id: parallelClass, name: parallelClass, campusId, teacherId: other },
+  });
+  await db.student.update({ where: { id }, data: { classId: parallelClass } });
+  const roster = (await pickup.teacherToday(other, parallelClass)).data;
+  assert.equal(roster.summary.inCare, 1);
+  const handoff = {
+    classId: parallelClass, date, operationId: randomUUID(),
+    status: "normal", pickupPersonType: "guardian", pickupPersonId: guardian.id,
+  };
+  await reject(pickup.leftCenter(teacherId, id, { ...handoff, classId }), 404);
+  await reject(pickup.leftCenter(other, id, { ...handoff, classId }), 409);
+  const water = () => care.batchWater(other, { date, classId: parallelClass, studentIds: [id] });
+  assert.equal((await water()).data.created, 1);
+  const leave = () => pickup.leftCenter(other, id, handoff);
+  const [first, retry] = await Promise.all([leave(), leave()]);
+  assert.equal(first.data.id, retry.data.id);
+  assert.equal(first.data.classId, parallelClass);
+  assert.equal(first.data.teacherId, other);
+  const original = await db.pickupRecord.findFirstOrThrow({
+    where: { studentId: id, serviceDate, type: "arrived_at_center" },
+  });
+  assert.equal(original.classId, classId);
+  assert.equal(original.teacherId, teacherId);
+  await reject(water(), 409);
+  console.log("same-campus transfer: current roster, care and checkout preserve arrival history");
+}
 async function cleanup() {
   const owned = { studentId: { in: ids } };
   await db.$transaction(async (tx) => {
@@ -565,6 +598,7 @@ async function run() {
     await followUp();
     await confirmArrival();
     await checkout();
+    await transferAfterArrival();
   } finally {
     await cleanup();
   }

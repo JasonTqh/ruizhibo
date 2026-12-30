@@ -353,7 +353,7 @@ export class StudentWorkflowService {
       if (!activeIds.length)
         throw new ConflictException("当前班级没有可打卡学生");
       await lockStudentDay(transaction, activeIds, context.date);
-      await assertCurrentClass(
+      const campusId = await assertCurrentClass(
         transaction,
         teacherId,
         context.classId,
@@ -384,7 +384,7 @@ export class StudentWorkflowService {
         ? await inCareIds(
             transaction,
             activeIds,
-            context.classId,
+            campusId,
             context.date,
             handledAt,
           )
