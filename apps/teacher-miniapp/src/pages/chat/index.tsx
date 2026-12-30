@@ -1,6 +1,13 @@
 // @ts-nocheck
-import React, { useEffect, useState } from "react";
-import { Button, Image, ScrollView, Text, Textarea, View } from "@tarojs/components";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Button,
+  Image,
+  ScrollView,
+  Text,
+  Textarea,
+  View,
+} from "@tarojs/components";
 import Taro, { useDidShow, useRouter } from "@tarojs/taro";
 import { teacherRequest } from "../../api";
 import { resolveApiAssetUrl } from "../../config";
@@ -21,6 +28,20 @@ export default function ChatPage() {
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
+  const [blocked, setBlocked] = useState(false);
+  const requestEpoch = useRef(0);
+  const revoked = useRef(false);
+  function handleRevocation(cause) {
+    if (![403, 404].includes(cause?.statusCode)) return false;
+    revoked.current = true;
+    requestEpoch.current++;
+    setBlocked(true);
+    setContent("");
+    setMessages([]);
+    setLoading(false);
+    Taro.setNavigationBarTitle({ title: "家长消息" }).catch(() => {});
+    return true;
+  }
   const [scrollTarget, setScrollTarget] = useState("message-list-end");
 
   useEffect(() => {
@@ -38,20 +59,30 @@ export default function ChatPage() {
       setLoading(false);
       return;
     }
-    if (showLoading) setLoading(true);
+    if (revoked.current) return;
+    const version = ++requestEpoch.current;
+    if (showLoading) {
+      setLoading(true);
+      setMessages([]);
+    }
     setError("");
     try {
       const [nextMessages, me] = await Promise.all([
         teacherRequest(`/teacher/conversations/${conversationId}/messages`),
-        currentUserId ? Promise.resolve({ id: currentUserId }) : teacherRequest("/me"),
+        currentUserId
+          ? Promise.resolve({ id: currentUserId })
+          : teacherRequest("/me"),
       ]);
+      if (version !== requestEpoch.current) return;
       setMessages(nextMessages);
       setCurrentUserId(me.id);
       scrollToLatest(nextMessages);
     } catch (loadError) {
+      if (version !== requestEpoch.current || handleRevocation(loadError))
+        return;
       setError(errorMessage(loadError, "消息加载失败，请重试。"));
     } finally {
-      if (showLoading) setLoading(false);
+      if (showLoading && version === requestEpoch.current) setLoading(false);
     }
   }
 
@@ -60,7 +91,8 @@ export default function ChatPage() {
   });
 
   async function send() {
-    if (sending || uploading || !conversationId) return;
+    if (sending || uploading || loading || revoked.current || !conversationId)
+      return;
     const nextContent = content.trim();
     if (!nextContent) {
       Taro.showToast({ title: "请输入消息内容", icon: "none" });
@@ -69,13 +101,17 @@ export default function ChatPage() {
     setSending(true);
     setError("");
     try {
-      await teacherRequest(`/teacher/conversations/${conversationId}/messages`, {
-        method: "POST",
-        data: { content: nextContent },
-      });
+      await teacherRequest(
+        `/teacher/conversations/${conversationId}/messages`,
+        {
+          method: "POST",
+          data: { content: nextContent },
+        },
+      );
       setContent("");
       await load(false);
     } catch (sendError) {
+      if (handleRevocation(sendError)) return;
       setError(errorMessage(sendError, "发送失败，输入内容已保留。"));
     } finally {
       setSending(false);
@@ -83,7 +119,9 @@ export default function ChatPage() {
   }
 
   async function chooseAndSendImages() {
-    if (sending || uploading || !conversationId) return;
+    if (sending || uploading || loading || revoked.current || !conversationId)
+      return;
+    let dispatching = false;
     try {
       const result = await Taro.chooseMedia({
         count: MAX_IMAGE_COUNT,
@@ -98,7 +136,7 @@ export default function ChatPage() {
       if (validFiles.length !== files.length) {
         Taro.showToast({ title: "单张图片不能超过 10 MB", icon: "none" });
       }
-      if (!validFiles.length) return;
+      if (!validFiles.length || revoked.current) return;
 
       setUploading(true);
       setError("");
@@ -107,12 +145,18 @@ export default function ChatPage() {
         const asset = await uploadMessageImage(file.tempFilePath);
         fileUrls.push(asset.url);
       }
-      await teacherRequest(`/teacher/conversations/${conversationId}/messages`, {
-        method: "POST",
-        data: { kind: "image", fileUrls },
-      });
+      if (revoked.current) return;
+      dispatching = true;
+      await teacherRequest(
+        `/teacher/conversations/${conversationId}/messages`,
+        {
+          method: "POST",
+          data: { kind: "image", fileUrls },
+        },
+      );
       await load(false);
     } catch (uploadError) {
+      if (dispatching && handleRevocation(uploadError)) return;
       if (!String(uploadError?.errMsg || uploadError).includes("cancel")) {
         setError(errorMessage(uploadError, "图片发送失败，请重试。"));
       }
@@ -123,11 +167,31 @@ export default function ChatPage() {
 
   function scrollToLatest(nextMessages = messages) {
     const lastMessage = nextMessages[nextMessages.length - 1];
-    const target = lastMessage ? `message-${lastMessage.id}` : "message-list-end";
+    const target = lastMessage
+      ? `message-${lastMessage.id}`
+      : "message-list-end";
     setScrollTarget("");
     Taro.nextTick(() => setScrollTarget(target));
   }
 
+  if (blocked)
+    return h(
+      View,
+      { className: "teacher-chat-page" },
+      h(
+        View,
+        { className: "chat-feedback chat-feedback--error" },
+        h(Text, null, "带班范围或家长绑定已变化，当前会话已停用。"),
+        h(
+          Button,
+          {
+            className: "chat-refresh",
+            onClick: () => Taro.redirectTo({ url: "/pages/messages/index" }),
+          },
+          "刷新会话列表",
+        ),
+      ),
+    );
   return h(
     View,
     { className: "teacher-chat-page" },
@@ -137,8 +201,16 @@ export default function ChatPage() {
       h(
         View,
         { className: "chat-statusbar__copy" },
-        h(Text, { className: "chat-statusbar__title" }, "消息已同步"),
-        h(Text, { className: "chat-statusbar__hint" }, "进入会话后，对方消息会自动标记为已读"),
+        h(
+          Text,
+          { className: "chat-statusbar__title" },
+          loading ? "正在同步" : error ? "请检查会话状态" : "消息已同步",
+        ),
+        h(
+          Text,
+          { className: "chat-statusbar__hint" },
+          "进入会话后，对方消息会自动标记为已读",
+        ),
       ),
       h(
         Button,
@@ -180,7 +252,11 @@ export default function ChatPage() {
               View,
               { className: "chat-empty" },
               h(Text, { className: "chat-empty__title" }, "开始一次家校沟通"),
-              h(Text, { className: "chat-empty__text" }, "可以先向家长问好或反馈孩子的情况。"),
+              h(
+                Text,
+                { className: "chat-empty__text" },
+                "可以先向家长问好或反馈孩子的情况。",
+              ),
             )
           : null,
         messages.map((message) => {
@@ -214,7 +290,8 @@ export default function ChatPage() {
                     ),
                   )
                 : null,
-              !imageUrls.length || (message.content && message.content !== "[图片]")
+              !imageUrls.length ||
+                (message.content && message.content !== "[图片]")
                 ? h(Text, { className: "chat-content" }, message.content)
                 : null,
             ),
@@ -236,7 +313,7 @@ export default function ChatPage() {
         {
           className: "chat-image-button",
           loading: uploading,
-          disabled: sending || uploading || !conversationId,
+          disabled: loading || sending || uploading || !conversationId,
           onClick: chooseAndSendImages,
         },
         uploading ? "上传" : "图片",
@@ -253,7 +330,7 @@ export default function ChatPage() {
           cursorSpacing: 18,
           confirmType: "send",
           confirmHold: false,
-          disabled: sending || uploading || !conversationId,
+          disabled: loading || sending || uploading || !conversationId,
           placeholder: "输入回复内容",
           onInput: (event) => setContent(event.detail.value),
           onConfirm: send,
@@ -268,7 +345,12 @@ export default function ChatPage() {
         {
           className: "chat-send",
           loading: sending,
-          disabled: sending || uploading || !conversationId || !content.trim(),
+          disabled:
+            loading ||
+            sending ||
+            uploading ||
+            !conversationId ||
+            !content.trim(),
           onClick: send,
         },
         sending ? "发送中" : "发送",

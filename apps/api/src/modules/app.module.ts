@@ -1,3 +1,4 @@
+import { OnboardingModule } from "./onboarding/onboarding.module";
 import { Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
 import { AdminModule } from "./admin/admin.module";
@@ -25,6 +26,7 @@ import { TrainingModule } from "./training/training.module";
     CareModule,
     DailyReportModule,
     AdminModule,
+    OnboardingModule,
     TeacherModule,
     TrainingModule,
     ParentModule,

@@ -3,7 +3,9 @@ import { academySections, canAccessAcademySection } from "./academy-sections";
 import CreateEntry from "../components/CreateEntry";
 import QueryTable from "../components/QueryTable";
 import QueryFields from "../components/QueryFields";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref,
+} from "react";
 import {
   Alert,
   Button,
@@ -50,6 +52,7 @@ interface Campus {
 }
 
 interface TrainingPanelProps {
+  refreshRef?: Ref<() => Promise<void>>;
   section?: string;
   onSectionChange?: (section: string) => void;
   request: RequestFn;
@@ -150,6 +153,7 @@ const SAFETY_DECLARATION =
   "我已确认该教师完成全部安全培训内容，并同意其本次安全培训通过。";
 
 export function TrainingPanel({
+  refreshRef,
   section = "overview",
   onSectionChange,
   request,
@@ -168,8 +172,9 @@ export function TrainingPanel({
   const [mentors, setMentors] = useState<Person[]>([]);
   const [trainingCampuses, setTrainingCampuses] = useState<Campus[]>([]);
   const [courses, setCourses] = useState<any[]>([]);
-  const [practical, setPractical] = useState<any[]>([]);
-  const [safety, setSafety] = useState<any[]>([]);
+  const [practical, setPractical] = useState<any[] | null>(null);
+  const [safety, setSafety] = useState<any[] | null>(null);
+  const activeLoad = useRef<AbortController | null>(null);
   const [feedback, setFeedback] = useState<any[]>([]);
   const [flags, setFlags] = useState<any[]>([]);
   const [permissions, setPermissions] = useState<any[]>([]);
@@ -205,64 +210,79 @@ export function TrainingPanel({
   }, [filters]);
 
   async function loadAll() {
+    activeLoad.current?.abort();
+    const controller = new AbortController();
+    activeLoad.current = controller;
+    const { signal } = controller;
+    const read = <T,>(path: string) => request<T>(path, { signal });
     setLoading(true);
     setError("");
     try {
-      const nextCapabilities = await request<TrainingCapabilities>(
-        "/admin/training/capabilities",
-      );
+      const nextCapabilities = await read<TrainingCapabilities>("/admin/training/capabilities");
+      if (signal.aborted) return;
       setCapabilities(nextCapabilities);
-      const canReviewPractical =
-        nextCapabilities.trainingManage || nextCapabilities.practicalConfirm;
+
+      // Keep the two review queues independent of each other and of management data.
+      const [checks, credentials, management] = await Promise.allSettled([
+        nextCapabilities.practicalConfirm
+          ? read<any[]>("/admin/training/practical/pending")
+          : Promise.resolve([]),
+        nextCapabilities.safetyConfirm
+          ? read<any[]>("/admin/training/safety/pending")
+          : Promise.resolve([]),
+        Promise.all([
+          nextCapabilities.trainingManage
+            ? read<Record<string, number>>(
+                `/admin/training/assignments/stats${filters.campusId ? `?campusId=${encodeURIComponent(filters.campusId)}` : ""}`,
+              )
+            : Promise.resolve({}),
+          nextCapabilities.trainingManage
+            ? read<any>(`/admin/training/assignments?${query}`)
+            : Promise.resolve({ items: [], total: 0 }),
+          nextCapabilities.trainingManage
+            ? read<any>("/admin/training/assignment-subjects")
+            : Promise.resolve({ teachers: [], mentors: [], campuses: [] }),
+          nextCapabilities.courseManage
+            ? read<any[]>("/admin/training/courses")
+            : Promise.resolve([]),
+          nextCapabilities.trainingManage
+            ? read<any>(`/admin/training/feedback?${query}`)
+            : Promise.resolve({ items: [] }),
+          nextCapabilities.trainingManage
+            ? read<any[]>("/admin/training/feature-flags")
+            : Promise.resolve([]),
+          nextCapabilities.permissionManage
+            ? read<any[]>("/admin/training/permissions")
+            : Promise.resolve([]),
+          nextCapabilities.permissionManage
+            ? read<Person[]>("/admin/training/permission-subjects")
+            : Promise.resolve([]),
+          nextCapabilities.trainingManage
+            ? read<any[]>("/admin/training/audit")
+            : Promise.resolve([]),
+        ]),
+      ]);
+      if (signal.aborted) return;
+      setPractical(checks.status === "fulfilled" ? checks.value : null);
+      setSafety(credentials.status === "fulfilled" ? credentials.value : null);
+      const failures = [
+        checks.status === "rejected" && "实操待办",
+        credentials.status === "rejected" && "安全待办",
+        management.status === "rejected" && "培训管理数据",
+      ].filter(Boolean);
+      if (failures.length) setError(failures.join("、") + "加载失败，请重试。");
+      if (management.status === "rejected") return;
       const [
         nextStats,
         list,
         nextSubjects,
         nextCourses,
-        nextPractical,
-        nextSafety,
         nextFeedback,
         nextFlags,
         nextPermissions,
         nextPermissionSubjects,
         nextAudits,
-      ] = await Promise.all([
-        nextCapabilities.trainingManage
-          ? request<Record<string, number>>(
-              `/admin/training/assignments/stats${filters.campusId ? `?campusId=${encodeURIComponent(filters.campusId)}` : ""}`,
-            )
-          : Promise.resolve({}),
-        nextCapabilities.trainingManage
-          ? request<any>(`/admin/training/assignments?${query}`)
-          : Promise.resolve({ items: [], total: 0 }),
-        nextCapabilities.trainingManage
-          ? request<any>("/admin/training/assignment-subjects")
-          : Promise.resolve({ teachers: [], mentors: [], campuses: [] }),
-        nextCapabilities.courseManage
-          ? request<any[]>("/admin/training/courses")
-          : Promise.resolve([]),
-        canReviewPractical
-          ? request<any[]>("/admin/training/practical/pending")
-          : Promise.resolve([]),
-        nextCapabilities.safetyConfirm
-          ? request<any[]>("/admin/training/safety/pending")
-          : Promise.resolve([]),
-        nextCapabilities.trainingManage
-          ? request<any>(`/admin/training/feedback?${query}`)
-          : Promise.resolve({ items: [] }),
-        nextCapabilities.trainingManage
-          ? request<any[]>("/admin/training/feature-flags")
-          : Promise.resolve([]),
-        nextCapabilities.permissionManage
-          ? request<any[]>("/admin/training/permissions")
-          : Promise.resolve([]),
-        nextCapabilities.permissionManage
-          ? request<Person[]>("/admin/training/permission-subjects")
-          : Promise.resolve([]),
-        nextCapabilities.trainingManage
-          ? request<any[]>("/admin/training/audit")
-          : Promise.resolve([]),
-      ]);
+      ] = management.value;
       setStats(nextStats);
       setAssignments(list.items);
       setAssignmentTotal(list.total);
@@ -270,23 +290,26 @@ export function TrainingPanel({
       setMentors(nextSubjects.mentors);
       setTrainingCampuses(nextSubjects.campuses);
       setCourses(nextCourses);
-      setPractical(nextPractical);
-      setSafety(nextSafety);
       setFeedback(nextFeedback.items);
       setFlags(nextFlags);
       setPermissions(nextPermissions);
       setPermissionSubjects(nextPermissionSubjects);
       setAudits(nextAudits);
     } catch (cause) {
+      if (signal.aborted) return;
+      setPractical(null);
+      setSafety(null);
       setError(cause instanceof Error ? cause.message : "培训数据加载失败");
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }
 
+  useImperativeHandle(refreshRef, () => loadAll);
   useEffect(() => {
     void loadAll();
-  }, [query]);
+    return () => activeLoad.current?.abort();
+  }, [query, token]);
 
   useEffect(() => {
     if (focusTeacherId) setFilters({ teacherId: focusTeacherId });
@@ -496,10 +519,10 @@ export function TrainingPanel({
           type="error"
           showIcon
           message={error}
-          action={<Button onClick={() => void loadAll()}>重试</Button>}
+          action={<Button loading={loading} onClick={() => void loadAll()}>重试</Button>}
         />
       ) : null}
-      {!loading &&
+      {!loading && !error &&
       !Object.values(capabilities).some((value) => value === true) ? (
         <Alert
           type="warning"
@@ -802,6 +825,7 @@ export function TrainingPanel({
                 label: "实操考核",
                 children: (
                   <TodoPanels
+                    loading={loading}
                     practical={practical}
                     safety={safety}
                     showPractical={true}
@@ -818,6 +842,7 @@ export function TrainingPanel({
                 label: "安全认证",
                 children: (
                   <TodoPanels
+                    loading={loading}
                     practical={practical}
                     safety={safety}
                     showPractical={false}
@@ -1031,8 +1056,8 @@ export function TrainingPanel({
           return (
             <AcademyOverview
               capabilities={capabilities}
-              practicalCount={practical.length}
-              safetyCount={safety.length}
+              practicalCount={practical?.length}
+              safetyCount={safety?.length}
               onNavigate={onSectionChange}
             />
           );
@@ -1074,18 +1099,12 @@ export function TrainingPanel({
               />
             </Card>
           );
-        return (
-          pages.find((page) => page.key === section)?.children ||
-          (!loading ? (
-            <Alert
-              type="warning"
-              showIcon
-              message="当前账号无权访问此学院模块，请联系有权限的管理员。"
-            />
-          ) : (
-            <Card loading />
-          ))
-        );
+        const page = pages.find((item) => item.key === section);
+        if (page) return page.children;
+        if (loading) return <Card loading />;
+        if (error) return null;
+        return <Alert type="warning" showIcon
+          message="当前账号无权访问此学院模块，请联系有权限的管理员。" />;
       })()}
 
       <AssignModal
@@ -1192,6 +1211,9 @@ export function TrainingPanel({
       />
       <PracticalModal
         target={practicalTarget}
+        loading={loading}
+        pending={practical}
+        onRetry={loadAll}
         onCancel={() => setPracticalTarget(null)}
         onSubmit={(values: any) =>
           mutate(
@@ -1206,6 +1228,9 @@ export function TrainingPanel({
       />
       <SafetyModal
         target={safetyTarget}
+        loading={loading}
+        pending={safety}
+        onRetry={loadAll}
         onCancel={() => setSafetyTarget(null)}
         onSubmit={(values: any) =>
           mutate(
@@ -1883,7 +1908,7 @@ function AssignmentDrawer({
         <Space direction="vertical" style={{ width: "100%" }} size={16}>
           <Descriptions bordered size="small" column={2}>
             <Descriptions.Item label="校区">
-              {detail.campus.name}
+              {detail.campus?.name || "总部培训"}
             </Descriptions.Item>
             <Descriptions.Item label="状态">
               {assignmentLabels[detail.status]}
@@ -2223,6 +2248,7 @@ function AttemptDetail({ course, attempt }: any) {
 }
 
 function TodoPanels({
+  loading,
   practical,
   safety,
   showPractical,
@@ -2233,10 +2259,12 @@ function TodoPanels({
   return (
     <Space direction="vertical" style={{ width: "100%" }} size={16}>
       {showPractical ? (
-        <Card title={`待实操确认（${practical.length}）`}>
+        <Card title={`待实操确认（${practical?.length ?? "—"}）`}>
           <Table
             rowKey="id"
-            dataSource={practical}
+            loading={loading}
+            dataSource={practical ?? []}
+            locale={{ emptyText: practical ? "暂无待办" : "暂未获取待办" }}
             pagination={false}
             columns={[
               { title: "教师", dataIndex: ["assignment", "teacher", "name"] },
@@ -2260,10 +2288,12 @@ function TodoPanels({
         </Card>
       ) : null}
       {showSafety ? (
-        <Card title={`待安全确认（${safety.length}）`}>
+        <Card title={`待安全确认（${safety?.length ?? "—"}）`}>
           <Table
             rowKey="id"
-            dataSource={safety}
+            loading={loading}
+            dataSource={safety ?? []}
+            locale={{ emptyText: safety ? "暂无待办" : "暂未获取待办" }}
             pagination={false}
             columns={[
               { title: "教师", dataIndex: ["teacher", "name"] },
@@ -2289,9 +2319,26 @@ function TodoPanels({
   );
 }
 
-function PracticalModal({ target, onCancel, onSubmit }: any) {
+function reviewWarning(target: any, pending: any[] | null) {
+  if (!target) return "";
+  if (!pending) return "待办加载失败，已保留填写内容。请重试后提交。";
+  const current = pending.find((item) => item.id === target.id);
+  if (!current) return "该待办已处理或不可用，请关闭后核对最新列表。";
+  const identity = (course: any) => [
+    course.id, course.snapshotId, course.attempts?.[0]?.id,
+  ];
+  const version = (item: any) =>
+    JSON.stringify((item.courses ?? [item]).map(identity));
+  return version(current) === version(target)
+    ? ""
+    : "培训轮次或课程已更新，请关闭后重新核对。";
+}
+
+function PracticalModal({ target, loading, pending, onRetry, onCancel, onSubmit }: any) {
   const [form] = Form.useForm();
   const items = target?.snapshot?.payload?.practicalItems ?? [];
+  const warning = reviewWarning(target, pending);
+  const blocked = loading || Boolean(warning);
   return (
     <Modal
       title={
@@ -2303,13 +2350,18 @@ function PracticalModal({ target, onCancel, onSubmit }: any) {
       onCancel={onCancel}
       onOk={() => form.submit()}
       okText="提交检查"
+      okButtonProps={{ disabled: blocked }}
       cancelText="取消"
       destroyOnHidden
     >
+      {warning && <Alert type="warning" message={warning} action={
+        !pending && <Button loading={loading} onClick={onRetry}>重试</Button>
+      } />}
       <Form
         form={form}
         layout="vertical"
-        onFinish={onSubmit}
+        preserve={false}
+        onFinish={blocked ? undefined : onSubmit}
         initialValues={{
           conclusion: "passed",
           checks: Object.fromEntries(items.map((x: any) => [x.id, true])),
@@ -2350,8 +2402,10 @@ function PracticalModal({ target, onCancel, onSubmit }: any) {
   );
 }
 
-function SafetyModal({ target, onCancel, onSubmit }: any) {
+function SafetyModal({ target, loading, pending, onRetry, onCancel, onSubmit }: any) {
   const [form] = Form.useForm();
+  const warning = reviewWarning(target, pending);
+  const blocked = loading || Boolean(warning);
   return (
     <Modal
       title={
@@ -2364,8 +2418,11 @@ function SafetyModal({ target, onCancel, onSubmit }: any) {
       cancelText="取消"
       width={780}
       destroyOnHidden
-      okButtonProps={{ danger: true }}
+      okButtonProps={{ danger: true, disabled: blocked }}
     >
+      {warning && <Alert type="warning" message={warning} action={
+        !pending && <Button loading={loading} onClick={onRetry}>重试</Button>
+      } />}
       <Alert
         type="warning"
         showIcon
@@ -2407,7 +2464,7 @@ function SafetyModal({ target, onCancel, onSubmit }: any) {
           },
         ]}
       />
-      <Form form={form} layout="vertical" onFinish={onSubmit}>
+      <Form form={form} layout="vertical" preserve={false} onFinish={blocked ? undefined : onSubmit}>
         <Form.Item
           name="declarationAccepted"
           valuePropName="checked"
@@ -2948,8 +3005,8 @@ function AcademyOverview({
   onNavigate,
 }: {
   capabilities: TrainingCapabilities;
-  practicalCount: number;
-  safetyCount: number;
+  practicalCount?: number;
+  safetyCount?: number;
   onNavigate?: (section: string) => void;
 }) {
   const allowed = academySections.filter(
@@ -2982,9 +3039,9 @@ function AcademyOverview({
             >
               <Typography.Paragraph>{item.description}</Typography.Paragraph>
               {item.key === "practical" ? (
-                <Tag color="orange">当前待处理 {practicalCount} 项</Tag>
+                <Tag color="orange">当前待处理 {practicalCount ?? "—"} 项</Tag>
               ) : item.key === "safety" ? (
-                <Tag color="red">当前待确认 {safetyCount} 项</Tag>
+                <Tag color="red">当前待确认 {safetyCount ?? "—"} 项</Tag>
               ) : null}
             </Card>
           </Col>

@@ -24,6 +24,12 @@ describe("teacher web authentication", () => {
     assert.deepEqual(fixture.auditActions, ["auth.teacher_web.login"]);
   });
 
+  it("allows prehire teachers to sign in to their personal training", async () => {
+    const fixture = await createFixture({ employmentStatus: TeacherEmploymentStatus.prehire });
+    const result = await fixture.service.teacherWebLogin({ phone: PHONE, password: PASSWORD }, "127.0.0.1");
+    assert.equal(result.data.user.role, UserRole.teacher);
+  });
+
   it("rejects a wrong password and records the failed attempt", async () => {
     const fixture = await createFixture();
     await assert.rejects(

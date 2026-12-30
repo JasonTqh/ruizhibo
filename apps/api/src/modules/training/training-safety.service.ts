@@ -117,6 +117,7 @@ export class TrainingSafetyService {
         data: {
           teacherId: context.assignment.teacherId,
           campusId: context.assignment.campusId,
+          scope: context.assignment.scope,
           assignmentId,
           courseAttemptId: context.attempt.id,
           actorId,
@@ -131,6 +132,7 @@ export class TrainingSafetyService {
         where: { teacherId: context.assignment.teacherId },
         update: {
           campusId: context.assignment.campusId,
+          scope: context.assignment.scope,
           status: TrainingSafetyStatus.valid,
           latestRecordId: record.id,
           validFrom: now,
@@ -139,6 +141,7 @@ export class TrainingSafetyService {
         create: {
           teacherId: context.assignment.teacherId,
           campusId: context.assignment.campusId,
+          scope: context.assignment.scope,
           status: TrainingSafetyStatus.valid,
           latestRecordId: record.id,
           validFrom: now,
@@ -165,6 +168,22 @@ export class TrainingSafetyService {
           completedAt: now,
         },
       });
+      const completedCourses = await tx.trainingAssignmentCourse.count({
+        where: { assignmentId, status: "completed" },
+      });
+      if (context.assignment.type === "onboarding" && completedCourses === 7) {
+        await tx.teacherOnboarding.updateMany({
+          where: {
+            teacherId: context.assignment.teacherId,
+            stage: { in: ["training", "qualified", "suspended"] },
+          },
+          data: {
+            stage: "qualified",
+            qualifiedAssignmentId: assignmentId,
+            qualifiedAt: now,
+          },
+        });
+      }
       await this.audit.log(
         {
           actorId,
@@ -248,6 +267,7 @@ export class TrainingSafetyService {
         data: {
           teacherId: context.assignment.teacherId,
           campusId: context.assignment.campusId,
+          scope: context.assignment.scope,
           assignmentId,
           courseAttemptId: context.attempt.id,
           actorId,
@@ -296,6 +316,13 @@ export class TrainingSafetyService {
           assignmentCourseId: context.course.id,
           dedupeKey: `safety-revoked:${record.id}`,
         },
+      });
+      await tx.teacherOnboarding.updateMany({
+        where: {
+          teacherId: context.assignment.teacherId,
+          stage: { not: "withdrawn" },
+        },
+        data: { stage: "suspended" },
       });
       await this.audit.log(
         {

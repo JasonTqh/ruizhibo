@@ -4,10 +4,18 @@ const taroSharedPath = resolve(
   __dirname,
   "../../../node_modules/.pnpm/@tarojs+shared@4.2.0/node_modules/@tarojs/shared",
 );
-const defaultApiBaseUrl = "http://localhost:3000/api";
+const productionApiBaseUrl = "https://api.ruizhibo.com/api";
+const isDevelopmentBuild =
+  process.env.NODE_ENV === "development" || process.argv.includes("--watch");
 const apiBaseUrl =
-  process.env.TARO_APP_API_BASE_URL?.trim() || defaultApiBaseUrl;
-const authMode = process.env.TARO_APP_AUTH_MODE?.trim() || "dev";
+  process.env.TARO_APP_API_BASE_URL?.trim() ||
+  (isDevelopmentBuild ? "http://localhost:3000/api" : productionApiBaseUrl);
+const authMode =
+  process.env.TARO_APP_AUTH_MODE?.trim() || (isDevelopmentBuild ? "dev" : "wechat");
+
+if (!isDevelopmentBuild && (!apiBaseUrl.startsWith("https://") || authMode !== "wechat")) {
+  throw new Error("家长端发布构建需要 HTTPS 地址和微信登录。本地开发请使用 dev:weapp。");
+}
 
 export default {
   projectName: "parent-miniapp",

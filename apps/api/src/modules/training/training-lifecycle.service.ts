@@ -76,14 +76,15 @@ export class TrainingLifecycleService {
       TrainingCourseStatus.awaiting_practical,
       TrainingCourseStatus.awaiting_safety,
     ];
-    const terminalLearning = terminalLearningStatuses.includes(nextCourseStatus);
+    const terminalLearning =
+      terminalLearningStatuses.includes(nextCourseStatus);
     const beforeStatus = attempt.assignmentCourse.status;
     await tx.trainingCourseAttempt.update({
       where: { id: attempt.id },
       data: {
         status: nextAttemptStatus,
         learningCompletedAt: terminalLearning
-          ? attempt.learningCompletedAt ?? new Date()
+          ? (attempt.learningCompletedAt ?? new Date())
           : null,
         completedAt:
           nextCourseStatus === TrainingCourseStatus.completed
@@ -129,7 +130,9 @@ export class TrainingLifecycleService {
             permission: TrainingPermission.practical_confirm,
             isActive: true,
             scopeKey: {
-              in: ["GLOBAL", attempt.assignmentCourse.assignment.campusId],
+              in: attempt.assignmentCourse.assignment.campusId
+                ? ["GLOBAL", attempt.assignmentCourse.assignment.campusId]
+                : ["GLOBAL"],
             },
           },
           select: { userId: true },
@@ -189,13 +192,18 @@ export class TrainingLifecycleService {
       if (next?.status === TrainingCourseStatus.locked) {
         await tx.trainingAssignmentCourse.update({
           where: { id: next.id },
-          data: { status: TrainingCourseStatus.available, unlockedAt: new Date() },
+          data: {
+            status: TrainingCourseStatus.available,
+            unlockedAt: new Date(),
+          },
         });
       }
     }
 
     if (current.status === TrainingCourseStatus.awaiting_safety) {
-      if (current.assignment.status !== TrainingAssignmentStatus.awaiting_safety) {
+      if (
+        current.assignment.status !== TrainingAssignmentStatus.awaiting_safety
+      ) {
         await tx.trainingAssignment.update({
           where: { id: current.assignmentId },
           data: {
@@ -204,23 +212,38 @@ export class TrainingLifecycleService {
           },
         });
       }
-      await tx.trainingSafetyCredential.upsert({
+      const existingCredential = await tx.trainingSafetyCredential.findUnique({
         where: { teacherId: current.assignment.teacherId },
-        update: {
-          campusId: current.assignment.campusId,
-          status: TrainingSafetyStatus.awaiting_confirmation,
-        },
-        create: {
-          teacherId: current.assignment.teacherId,
-          campusId: current.assignment.campusId,
-          status: TrainingSafetyStatus.awaiting_confirmation,
-        },
       });
+      if (!(
+        existingCredential?.validUntil &&
+        existingCredential.validUntil > new Date() &&
+        ["valid", "expiring"].includes(existingCredential.status)
+      )) {
+        await tx.trainingSafetyCredential.upsert({
+          where: { teacherId: current.assignment.teacherId },
+          update: {
+            campusId: current.assignment.campusId,
+            scope: current.assignment.scope,
+            status: TrainingSafetyStatus.awaiting_confirmation,
+          },
+          create: {
+            teacherId: current.assignment.teacherId,
+            campusId: current.assignment.campusId,
+            scope: current.assignment.scope,
+            status: TrainingSafetyStatus.awaiting_confirmation,
+          },
+        });
+      }
       const recipients = await tx.trainingPermissionGrant.findMany({
         where: {
           permission: TrainingPermission.safety_confirm,
           isActive: true,
-          scopeKey: { in: ["GLOBAL", current.assignment.campusId] },
+          scopeKey: {
+            in: current.assignment.campusId
+              ? ["GLOBAL", current.assignment.campusId]
+              : ["GLOBAL"],
+          },
         },
         select: { userId: true },
       });

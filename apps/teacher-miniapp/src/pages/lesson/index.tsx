@@ -24,7 +24,7 @@ const emptyForm = () => ({
   status: "draft",
 });
 
-export default function LessonPage({ embedded = false }) {
+export default function LessonPage({ embedded = false, refreshKey = 0 }) {
   const loadingRef = useRef(false);
   const [classes, setClasses] = useState([]);
   const [lessonPlans, setLessonPlans] = useState([]);
@@ -66,7 +66,7 @@ export default function LessonPage({ embedded = false }) {
 
   useEffect(() => {
     load();
-  }, []);
+  }, [refreshKey]);
 
   useDidShow(() => {
     load();
@@ -165,7 +165,7 @@ export default function LessonPage({ embedded = false }) {
       setFormVisible(false);
       setEditingId("");
       Taro.showToast({
-        title: targetStatus === "published" ? "已同步到教学记录" : "草稿已保存",
+        title: targetStatus === "published" ? "教案已发布，等待授课" : "草稿已保存",
         icon: "success",
       });
       await load(scope, false);
@@ -185,7 +185,10 @@ export default function LessonPage({ embedded = false }) {
         method: "PATCH",
         data: { status },
       });
-      Taro.showToast({ title: statusToast(status), icon: "success" });
+      Taro.showToast({
+        title: plan.taughtAt && status === "published" ? "已恢复，保留授课状态" : statusToast(status),
+        icon: "success",
+      });
       await load(scope, false);
     } catch (statusError) {
       setError(errorMessage(statusError, "教案状态更新失败，请重试。"));
@@ -213,7 +216,7 @@ export default function LessonPage({ embedded = false }) {
           h(
             Text,
             { className: "lesson-description" },
-            "发布后自动进入教学记录，线下授课结束后补齐课堂情况。",
+            "发布后进入待授课列表。上完课后，在教学记录中确认并补记。",
           ),
         ),
         h(
@@ -343,7 +346,7 @@ function renderForm({
         h(
           Text,
           { className: "lesson-form-hint" },
-          "草稿可继续完善；发布后自动同步为待课后补齐记录。",
+          "草稿可继续完善。发布后列为待授课。",
         ),
       ),
       h(Text, { className: "lesson-form-close", onClick: closeForm }, "×"),
@@ -457,7 +460,7 @@ function renderForm({
           disabled: saving,
           onClick: () => save("published"),
         },
-        "发布并同步教学记录",
+        "发布教案",
       ),
     ),
   );
@@ -497,7 +500,7 @@ function renderPlanCard(plan, actions) {
       h(
         Text,
         { className: `lesson-status lesson-status--${plan.status}` },
-        statusLabel(plan.status),
+        plan.status === "published" ? (plan.taughtAt ? "已授课" : "待授课") : statusLabel(plan.status),
       ),
     ),
     actions.expanded
@@ -525,7 +528,7 @@ function renderPlanCard(plan, actions) {
         },
         actions.expanded ? "收起详情" : "查看详情",
       ),
-      plan.status !== "archived"
+      plan.status !== "archived" && !plan.taughtAt
         ? h(
             Button,
             {
@@ -568,9 +571,9 @@ function renderPlanCard(plan, actions) {
                 size: "mini",
                 loading: actions.busy,
                 disabled: actions.busy,
-                onClick: () => actions.onStatus("draft"),
+                onClick: () => actions.onStatus(plan.taughtAt ? "published" : "draft"),
               },
-              "转为草稿",
+              plan.taughtAt ? "恢复为已发布" : "转为草稿",
             ),
     ),
   );

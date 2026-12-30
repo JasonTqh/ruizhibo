@@ -199,8 +199,8 @@ try {
   $overdueRow = @($assignments.overdue.submissions | Where-Object { $_.studentId -eq $students.main.id }) | Select-Object -First 1
   $homeworkAsset = Invoke-Api -Method "POST" -Path "/files" -Token $parentAToken -Body @{ fileName = "cp36-homework.png"; mimeType = "image/png"; base64 = $pngBase64; size = 68; scene = "homework" } -ExpectedStatus 201
   Invoke-Api -Method "POST" -Path "/parent/homework-submissions/$($submittedRow.id)/submit" -Token $parentAToken -Body @{ content = "current student submission"; fileUrls = @($homeworkAsset.Body.data.url) } -ExpectedStatus 201 | Out-Null
-  Invoke-Api -Method "POST" -Path "/parent/homework-submissions/$($reviewedRow.id)/submit" -Token $parentAToken -Body @{ content = "submission to review" } -ExpectedStatus 201 | Out-Null
-  Invoke-Api -Method "PATCH" -Path "/teacher/homework-submissions/$($reviewedRow.id)" -Token $teacherAToken -Body @{ status = "reviewed"; remark = "reviewed" } -ExpectedStatus 200 | Out-Null
+  $toReview = Invoke-Api -Method "POST" -Path "/parent/homework-submissions/$($reviewedRow.id)/submit" -Token $parentAToken -Body @{ content = "submission to review" } -ExpectedStatus 201
+  Invoke-Api -Method "PATCH" -Path "/teacher/homework-submissions/$($reviewedRow.id)" -Token $teacherAToken -Body @{ status = "reviewed"; revision = $toReview.Body.data.revision; remark = "reviewed" } -ExpectedStatus 200 | Out-Null
   Invoke-Fixture "set-homework-status" $overdueRow.id "unused" "overdue" | Out-Null
   Invoke-Api -Method "POST" -Path "/teacher/students/$($students.main.id)/growth-records" -Token $teacherAToken -Body @{ title = "parent-visible growth"; content = "organized learning supplies"; visibleToParent = $true } -ExpectedStatus 201 | Out-Null
   Invoke-Api -Method "POST" -Path "/teacher/students/$($students.main.id)/growth-records" -Token $teacherAToken -Body @{ title = "internal growth"; content = "must not enter parent report"; visibleToParent = $false } -ExpectedStatus 201 | Out-Null

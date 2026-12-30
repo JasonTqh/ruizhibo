@@ -18,6 +18,10 @@ import {
 } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import {
+  canAccessTeacherBusiness,
+  teacherDutyInclude,
+} from "../auth/teacher-duty";
+import {
   StartStudySessionDto,
   StudyHeartbeatDto,
   SubmitQuizDto,
@@ -29,6 +33,7 @@ import {
   calculateHeartbeatSeconds,
   deadlineStatus,
   gradeQuiz,
+  isCourseProgressComplete,
   mergeWatchedRanges,
   VIDEO_COMPLETION_PERCENT,
   watchedPercent,
@@ -74,7 +79,9 @@ export class TrainingTeacherService {
   async home(teacherId: string) {
     const assignment = await this.currentAssignment(teacherId);
     const campusIds = assignment
-      ? [assignment.campusId]
+      ? assignment.campusId
+        ? [assignment.campusId]
+        : []
       : await this.teacherCampusIds(teacherId);
     const enabledFlags = await this.prisma.trainingFeatureFlag.findMany({
       where: { campusId: { in: campusIds }, enabled: true },
@@ -82,40 +89,109 @@ export class TrainingTeacherService {
     });
     const enabled = Boolean(
       assignment
-        ? enabledFlags.some((flag) => flag.campusId === assignment.campusId)
-        : enabledFlags.length,
+        ? await this.access.isCampusEnabled(assignment.campusId)
+        : enabledFlags.length ||
+            (process.env.CENTRAL_TRAINING_ENABLED === "true" &&
+              (await this.prisma.trainingAssignment.count({
+                where: { teacherId, scope: "central" },
+              }))),
     );
     if (!enabled) {
       return { data: { enabled: false, assignment: null } };
     }
-    const [safety, unread, libraryCount, feedbackInvitation] =
-      await Promise.all([
-        this.prisma.trainingSafetyCredential.findUnique({
-          where: { teacherId },
-        }),
-        this.prisma.trainingNotification.count({
-          where: { userId: teacherId, readAt: null },
-        }),
-        this.prisma.trainingCourse.count({ where: { status: "enabled" } }),
-        this.prisma.trainingAssignment.findFirst({
-          where: {
-            teacherId,
-            status: TrainingAssignmentStatus.completed,
-            feedback: null,
-          },
-          orderBy: { completedAt: "desc" },
-          select: {
-            id: true,
-            roundNumber: true,
-            completedAt: true,
-            campus: { select: { id: true, name: true } },
-          },
-        }),
-      ]);
+    const [
+      safety,
+      unread,
+      libraryCount,
+      feedbackInvitation,
+      reviewer,
+      onboardingResult,
+    ] = await Promise.all([
+      this.prisma.trainingSafetyCredential.findUnique({
+        where: { teacherId },
+      }),
+      this.prisma.trainingNotification.count({
+        where: { userId: teacherId, readAt: null },
+      }),
+      this.prisma.trainingCourse.count({ where: { status: "enabled" } }),
+      this.prisma.trainingAssignment.findFirst({
+        where: {
+          teacherId,
+          status: TrainingAssignmentStatus.completed,
+          feedback: null,
+        },
+        orderBy: { completedAt: "desc" },
+        select: {
+          id: true,
+          roundNumber: true,
+          completedAt: true,
+          campus: { select: { id: true, name: true } },
+        },
+      }),
+      this.prisma.user.findFirst({
+        where: {
+          id: teacherId,
+          employmentStatus: "employed",
+          OR: [
+            {
+              trainingGrants: {
+                some: { isActive: true, permission: "practical_confirm" },
+              },
+            },
+            {
+              mentoredAssignments: {
+                some: { scope: "campus", activeSlot: { not: null } },
+              },
+            },
+          ],
+        },
+        include: teacherDutyInclude,
+      }),
+      // 安全确认后 activeSlot 已释放，结果按合格轮次查，不能用最近一轮复训代替。
+      assignment
+        ? null
+        : this.prisma.trainingAssignment.findFirst({
+            where: {
+              teacherId,
+              type: "onboarding",
+              status: "completed",
+              qualifiedOnboardings: {
+                some: { teacherId, stage: { in: ["qualified", "on_duty"] } },
+              },
+            },
+            select: {
+              id: true,
+              roundNumber: true,
+              completedAt: true,
+              qualifiedOnboardings: {
+                where: { teacherId },
+                select: { stage: true },
+              },
+              courses: {
+                orderBy: { sortOrder: "asc" },
+                select: {
+                  id: true,
+                  status: true,
+                  completedAt: true,
+                  snapshot: { select: { courseName: true } },
+                },
+              },
+            },
+          }),
+    ]);
     return {
       data: {
         enabled: true,
         assignment: assignment ? this.assignmentSummary(assignment) : null,
+        canReviewPractical: !!reviewer && canAccessTeacherBusiness(reviewer),
+        onboardingResult: onboardingResult && {
+          id: onboardingResult.id,
+          roundNumber: onboardingResult.roundNumber,
+          completedAt: onboardingResult.completedAt,
+          awaitingPlacement:
+            onboardingResult.qualifiedOnboardings[0]?.stage === "qualified",
+          courses: onboardingResult.courses,
+        },
         safety,
         unreadNotifications: unread,
         libraryCount,
@@ -217,8 +293,9 @@ export class TrainingTeacherService {
     return {
       data: courses.map((course) => {
         const formal = formalByCourseId.get(course.id);
+        const frozen = assignment?.status === TrainingAssignmentStatus.frozen;
         const formalLocked =
-          !formal || formal.status === TrainingCourseStatus.locked;
+          !formal || frozen || formal.status === TrainingCourseStatus.locked;
         return {
           id: course.id,
           code: course.code,
@@ -232,9 +309,11 @@ export class TrainingTeacherService {
           formalLocked,
           lockedReason: !formal
             ? "课程未包含在当前培训计划中"
-            : formal.status === TrainingCourseStatus.locked
-              ? "请先完成上一门必修课程"
-              : null,
+            : frozen
+              ? "当前培训已冻结，请联系管理员"
+              : formal.status === TrainingCourseStatus.locked
+                ? "请先完成上一门必修课程"
+                : null,
           progressNotice: "资料库查阅不计入正式培训进度",
         };
       }),
@@ -350,7 +429,9 @@ export class TrainingTeacherService {
       throw new ForbiddenException("不能更新其他教师的学习进度");
     }
     if (!session.isActive) {
-      return { data: { updatedSession: session, creditedSeconds: 0 } };
+      // 重试已结束的会话时与正常响应保持相同的会话字段，不返回关联课程快照。
+      const { courseAttempt: _attempt, ...updatedSession } = session;
+      return { data: { updatedSession, creditedSeconds: 0 } };
     }
     await this.assertLearnable({
       assignment: course.assignment,
@@ -484,7 +565,25 @@ export class TrainingTeacherService {
         tx,
         session.courseAttemptId,
       );
-      return { updatedSession, creditedSeconds };
+      // 回执与写入在同一事务内读取，保持与正式计时及视频去重结果一致。
+      const progress = await tx.trainingCourseAttempt.findUniqueOrThrow({
+        where: { id: session.courseAttemptId },
+        select: {
+          attemptNumber: true,
+          accumulatedSeconds: true,
+          assignmentCourse: { select: { status: true } },
+          chapterProgress: {
+            where: { chapterKey: session.chapterKey },
+            select: {
+              chapterKey: true,
+              completedAt: true,
+              videoPositionSeconds: true,
+              watchedPercent: true,
+            },
+          },
+        },
+      });
+      return { updatedSession, creditedSeconds, progress };
     });
     return { data: result };
   }
@@ -620,9 +719,13 @@ export class TrainingTeacherService {
           TrainingCourseStatus.in_progress,
         ],
       });
-      previousCount = await tx.trainingQuizAttempt.count({
+      const previous = await tx.trainingQuizAttempt.findMany({
         where: { courseAttemptId: context.attempt.id },
+        select: { passed: true },
       });
+      if (previous.some((item) => item.passed))
+        throw new ConflictException("本轮测验已通过，无需再次提交");
+      previousCount = previous.length;
       if (
         payload.quiz!.maxAttempts !== null &&
         previousCount >= payload.quiz!.maxAttempts
@@ -748,7 +851,7 @@ export class TrainingTeacherService {
   }
 
   private async assertLearnable(context: {
-    assignment: { campusId: string; status: TrainingAssignmentStatus };
+    assignment: { campusId: string | null; status: TrainingAssignmentStatus };
     course: { status: TrainingCourseStatus };
     attempt: { status: TrainingAttemptStatus };
   }) {
@@ -783,13 +886,8 @@ export class TrainingTeacherService {
     > & {},
   ) {
     const courses = assignment.courses;
-    const completedStatuses: TrainingCourseStatus[] = [
-      TrainingCourseStatus.completed,
-      TrainingCourseStatus.exempted,
-      TrainingCourseStatus.awaiting_safety,
-    ];
     const completed = courses.filter((course) =>
-      completedStatuses.includes(course.status),
+      isCourseProgressComplete(course.status),
     ).length;
     const currentStatuses: TrainingCourseStatus[] = [
       TrainingCourseStatus.available,
@@ -860,6 +958,11 @@ export class TrainingTeacherService {
       chapterProgress: attempt.chapterProgress,
       latestQuiz: attempt.quizAttempts[0] ?? null,
       quizAttemptCount: attempt.quizAttempts.length,
+      quizPassed: attempt.quizAttempts.some((item) => item.passed),
+      attemptsRemaining:
+        payload.quiz?.maxAttempts == null
+          ? null
+          : Math.max(0, payload.quiz.maxAttempts - attempt.quizAttempts.length),
       latestPractical: attempt.practicalChecks[0] ?? null,
       practicalHistory: attempt.practicalChecks.map((check) => ({
         conclusion: check.conclusion,
@@ -909,7 +1012,9 @@ export class TrainingTeacherService {
     return [
       ...new Set([
         ...classes.map((item) => item.campusId),
-        ...assignments.map((item) => item.campusId),
+        ...assignments
+          .map((item) => item.campusId)
+          .filter((id): id is string => id !== null),
       ]),
     ];
   }
@@ -920,6 +1025,13 @@ export class TrainingTeacherService {
       await this.access.assertCampusEnabled(assignment.campusId);
       return;
     }
+    if (
+      process.env.CENTRAL_TRAINING_ENABLED === "true" &&
+      (await this.prisma.trainingAssignment.count({
+        where: { teacherId, scope: "central" },
+      }))
+    )
+      return;
     const campusIds = await this.teacherCampusIds(teacherId);
     const enabled = await this.prisma.trainingFeatureFlag.count({
       where: { campusId: { in: campusIds }, enabled: true },

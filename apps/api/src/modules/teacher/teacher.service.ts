@@ -1,3 +1,8 @@
+import { loadNoticeAudience } from "./notice-audience";
+import {
+  lockActiveConversation,
+  readConversation,
+} from "../messages/conversation-access";
 import {
   BadRequestException,
   ConflictException,
@@ -27,6 +32,14 @@ import { CreateHomeworkDto } from "./dto/create-homework.dto";
 import { CreateLessonPlanDto } from "./dto/create-lesson-plan.dto";
 import { CreateNoticeDto } from "./dto/create-notice.dto";
 import { CreateResearchActivityDto } from "./dto/create-research-activity.dto";
+import {
+  checkAttendance,
+  checkVersion,
+  lockedLesson,
+  saveRecord,
+} from "./instruction";
+import { CompleteResearchDto } from "./dto/complete-research.dto";
+import { ConfirmLessonDto } from "./dto/confirm-lesson.dto";
 import { CreateTeachingRecordDto } from "./dto/create-teaching-record.dto";
 import { SendTeacherMessageDto } from "./dto/send-teacher-message.dto";
 import {
@@ -39,14 +52,15 @@ import { UpdateLessonPlanStatusDto } from "./dto/update-lesson-plan-status.dto";
 import { UpdateResearchActivityDto } from "./dto/update-research-activity.dto";
 import { UpdateResearchParticipationDto } from "./dto/update-research-participation.dto";
 
-const RESEARCH_ACTIVITY_INCLUDE = Prisma.validator<Prisma.ResearchActivityInclude>()({
-  organizer: { select: { id: true, name: true } },
-  campus: { select: { id: true, name: true } },
-  participants: {
-    orderBy: { joinedAt: "asc" },
-    include: { teacher: { select: { id: true, name: true } } },
-  },
-});
+const RESEARCH_ACTIVITY_INCLUDE =
+  Prisma.validator<Prisma.ResearchActivityInclude>()({
+    organizer: { select: { id: true, name: true } },
+    campus: { select: { id: true, name: true } },
+    participants: {
+      orderBy: { joinedAt: "asc" },
+      include: { teacher: { select: { id: true, name: true } } },
+    },
+  });
 
 type ResearchActivityWithRelations = Prisma.ResearchActivityGetPayload<{
   include: typeof RESEARCH_ACTIVITY_INCLUDE;
@@ -66,7 +80,8 @@ export class TeacherService {
       select: {
         id: true,
         name: true,
-        _count: { select: { students: true } },
+        campus: { select: { name: true } },
+        _count: { select: { students: { where: { status: "active" } } } },
       },
       orderBy: { createdAt: "asc" },
     });
@@ -74,16 +89,22 @@ export class TeacherService {
     const today = chinaBusinessDate();
     const sessions = await this.prisma.workflowSession.findMany({
       where: {
-        teacherId,
+        class: { teacherId },
         date: today,
       },
       select: {
-        id: true,
         classId: true,
-        status: true,
         steps: {
           select: {
             checked: true,
+            studentSteps: {
+              where: {
+                status: "exception",
+                followUp: null,
+                student: { status: "active", class: { teacherId } },
+              },
+              select: { student: { select: { classId: true } } },
+            },
           },
         },
       },
@@ -113,7 +134,28 @@ export class TeacherService {
           ),
         },
         homeworkPending,
-        classes,
+        classes: classes.map((klass) => {
+          const session = sessions.find((item) => item.classId === klass.id);
+          return {
+            ...klass,
+            workflow: session
+              ? {
+                  stepCount: session.steps.length,
+                  uncheckedStepCount: session.steps.filter(
+                    (step) => !step.checked,
+                  ).length,
+                  pendingFollowUps: session.steps.reduce(
+                    (n, step) =>
+                      n +
+                      step.studentSteps.filter(
+                        (row) => row.student.classId === klass.id,
+                      ).length,
+                    0,
+                  ),
+                }
+              : null,
+          };
+        }),
       },
     };
   }
@@ -241,32 +283,34 @@ export class TeacherService {
   async createTeachingRecord(teacherId: string, dto: CreateTeachingRecordDto) {
     await this.assertTeacherClass(teacherId, dto.classId);
 
-    const record = await this.prisma.teachingRecord.create({
-      data: {
-        teacherId,
-        classId: dto.classId,
-        date: new Date(dto.date),
-        course: dto.course,
-        content: dto.content,
-        tags: dto.tags ?? [],
-      },
-      include: {
-        class: { select: { id: true, name: true } },
-      },
-    });
-
-    await this.audit.log({
-      userId: teacherId,
-      action: "teacher.teachingRecord.create",
-      targetType: "TeachingRecord",
-      targetId: record.id,
-      detail: {
-        classId: dto.classId,
-        course: dto.course,
-      },
-    });
-
+    const record = await this.prisma.$transaction((tx) =>
+      saveRecord(tx, this.audit, teacherId, dto),
+    );
     return { data: record };
+  }
+
+  async confirmLesson(teacherId: string, id: string, dto: ConfirmLessonDto) {
+    const lesson = await this.prisma.$transaction(async (tx) => {
+      const plan = await lockedLesson(tx, teacherId, id);
+      if (plan.taughtAt && plan.status === "published") return plan;
+      checkVersion(plan, dto.planUpdatedAt);
+      const updated = await tx.lessonPlan.update({
+        where: { id },
+        data: { taughtAt: new Date() },
+      });
+      await this.audit.log(
+        {
+          userId: teacherId,
+          action: "teacher.lessonPlan.taught",
+          targetType: "LessonPlan",
+          targetId: id,
+          detail: { classId: plan.classId },
+        },
+        tx,
+      );
+      return updated;
+    });
+    return { data: lesson };
   }
 
   async growthFeedbacks(teacherId: string) {
@@ -274,6 +318,7 @@ export class TeacherService {
       where: {
         teacherId,
         type: GrowthRecordType.teacher_feedback,
+        student: { class: { teacherId } },
       },
       orderBy: [{ happenedAt: "desc" }, { createdAt: "desc" }],
       take: 100,
@@ -297,7 +342,10 @@ export class TeacherService {
   }
 
   async lessonPlans(teacherId: string, scope = "week") {
-    const where: Prisma.LessonPlanWhereInput = { teacherId };
+    const where: Prisma.LessonPlanWhereInput = {
+      teacherId,
+      class: { teacherId },
+    };
     if (scope === "draft") {
       where.status = LessonPlanStatus.draft;
     } else if (scope === "week") {
@@ -332,7 +380,8 @@ export class TeacherService {
         objectives: dto.objectives.trim(),
         content: dto.content.trim(),
         status: dto.status ?? LessonPlanStatus.draft,
-        publishedAt: dto.status === LessonPlanStatus.published ? new Date() : null,
+        publishedAt:
+          dto.status === LessonPlanStatus.published ? new Date() : null,
       },
       include: {
         class: { select: { id: true, name: true } },
@@ -360,12 +409,14 @@ export class TeacherService {
     dto: UpdateLessonPlanDto,
   ) {
     const existing = await this.assertOwnedLessonPlan(teacherId, lessonPlanId);
+    if (existing.taughtAt)
+      throw new ConflictException("已确认授课的教案不可修改");
     if (dto.classId && dto.classId !== existing.classId) {
       await this.assertTeacherClass(teacherId, dto.classId);
     }
 
     const lessonPlan = await this.prisma.lessonPlan.update({
-      where: { id: lessonPlanId },
+      where: { id: lessonPlanId, taughtAt: null, teacherId },
       data: {
         ...(dto.classId !== undefined ? { classId: dto.classId } : {}),
         ...(dto.theme !== undefined ? { theme: dto.theme.trim() } : {}),
@@ -380,7 +431,9 @@ export class TeacherService {
           : {}),
         ...(dto.content !== undefined ? { content: dto.content.trim() } : {}),
         ...(dto.status !== undefined ? { status: dto.status } : {}),
-        ...(dto.status === LessonPlanStatus.published && !existing.publishedAt ? { publishedAt: new Date() } : {}),
+        ...(dto.status === LessonPlanStatus.published && !existing.publishedAt
+          ? { publishedAt: new Date() }
+          : {}),
       },
       include: {
         class: { select: { id: true, name: true } },
@@ -407,9 +460,21 @@ export class TeacherService {
     dto: UpdateLessonPlanStatusDto,
   ) {
     const existing = await this.assertOwnedLessonPlan(teacherId, lessonPlanId);
+    if (existing.taughtAt && dto.status === "draft") {
+      throw new ConflictException("已确认授课的教案不可改回草稿");
+    }
     const lessonPlan = await this.prisma.lessonPlan.update({
-      where: { id: lessonPlanId },
-      data: { status: dto.status, ...(dto.status === LessonPlanStatus.published && !existing.publishedAt ? { publishedAt: new Date() } : {}) },
+      where: {
+        id: lessonPlanId,
+        teacherId,
+        ...(dto.status === "draft" ? { taughtAt: null } : {}),
+      },
+      data: {
+        status: dto.status,
+        ...(dto.status === LessonPlanStatus.published && !existing.publishedAt
+          ? { publishedAt: new Date() }
+          : {}),
+      },
       include: {
         class: { select: { id: true, name: true } },
       },
@@ -445,7 +510,11 @@ export class TeacherService {
     };
 
     if (type && type !== "all") {
-      if (!Object.values(ResearchActivityType).includes(type as ResearchActivityType)) {
+      if (
+        !Object.values(ResearchActivityType).includes(
+          type as ResearchActivityType,
+        )
+      ) {
         throw new BadRequestException("Unsupported research activity type");
       }
       where.type = type as ResearchActivityType;
@@ -453,7 +522,9 @@ export class TeacherService {
 
     if (scope === "upcoming") {
       where.endAt = { gte: new Date() };
-      where.status = { in: [ResearchActivityStatus.open, ResearchActivityStatus.draft] };
+      where.status = {
+        in: [ResearchActivityStatus.open, ResearchActivityStatus.draft],
+      };
     } else if (scope === "mine") {
       where.OR = [
         { organizerId: teacherId },
@@ -487,8 +558,14 @@ export class TeacherService {
     teacherId: string,
     dto: CreateResearchActivityDto,
   ) {
+    if (dto.status === ResearchActivityStatus.completed) {
+      throw new BadRequestException("请先发布活动，点名后结束");
+    }
     await this.assertTeacherCampus(teacherId, dto.campusId);
-    const { startAt, endAt } = this.researchActivityDates(dto.startAt, dto.endAt);
+    const { startAt, endAt } = this.researchActivityDates(
+      dto.startAt,
+      dto.endAt,
+    );
     const activity = await this.prisma.researchActivity.create({
       data: {
         organizerId: teacherId,
@@ -534,6 +611,14 @@ export class TeacherService {
       teacherId,
       activityId,
     );
+    if (
+      dto.status === ResearchActivityStatus.completed ||
+      existing.attendanceTakenAt
+    ) {
+      throw new ConflictException(
+        "请由组织者在点名页结束活动，已点名的活动不能再修改",
+      );
+    }
     let dates: { startAt: Date; endAt: Date } | undefined;
     if (dto.startAt !== undefined || dto.endAt !== undefined) {
       dates = this.researchActivityDates(
@@ -543,7 +628,11 @@ export class TeacherService {
     }
 
     const activity = await this.prisma.researchActivity.update({
-      where: { id: activityId },
+      where: {
+        id: activityId,
+        organizerId: teacherId,
+        attendanceTakenAt: null,
+      },
       data: {
         ...(dto.type !== undefined ? { type: dto.type } : {}),
         ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
@@ -575,35 +664,104 @@ export class TeacherService {
     activityId: string,
     dto: UpdateResearchParticipationDto,
   ) {
-    const activity = await this.assertVisibleResearchActivity(
-      teacherId,
-      activityId,
-    );
-    if (activity.status !== ResearchActivityStatus.open) {
-      throw new ConflictException("当前活动未开放参与操作");
-    }
     if (dto.status === ResearchParticipationStatus.attended) {
       throw new ForbiddenException("活动出席状态需由活动组织者确认");
     }
-
-    await this.prisma.researchParticipant.upsert({
-      where: { activityId_teacherId: { activityId, teacherId } },
-      update: { status: dto.status },
-      create: { activityId, teacherId, status: dto.status },
+    const campusIds = await this.teacherCampusIds(teacherId);
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Registration and final attendance must see the same roster.
+      await tx.$queryRaw`SELECT id FROM "ResearchActivity" WHERE id = ${activityId} FOR UPDATE`;
+      const activity = await tx.researchActivity.findFirst({
+        where: { id: activityId, campusId: { in: campusIds } },
+        select: { status: true, attendanceTakenAt: true },
+      });
+      if (!activity) throw new NotFoundException("未找到教研活动");
+      if (
+        activity.status !== ResearchActivityStatus.open ||
+        activity.attendanceTakenAt
+      ) {
+        throw new ConflictException("当前活动未开放参与操作");
+      }
+      await tx.researchParticipant.upsert({
+        where: { activityId_teacherId: { activityId, teacherId } },
+        update: { status: dto.status },
+        create: { activityId, teacherId, status: dto.status },
+      });
+      await this.audit.log(
+        {
+          userId: teacherId,
+          action: "teacher.researchActivity.participation",
+          targetType: "ResearchActivity",
+          targetId: activityId,
+          detail: { status: dto.status },
+        },
+        tx,
+      );
+      return tx.researchActivity.findUniqueOrThrow({
+        where: { id: activityId },
+        include: RESEARCH_ACTIVITY_INCLUDE,
+      });
     });
+    return { data: this.researchActivityView(updated, teacherId) };
+  }
 
-    const updated = await this.prisma.researchActivity.findUniqueOrThrow({
-      where: { id: activityId },
-      include: RESEARCH_ACTIVITY_INCLUDE,
+  async completeResearch(
+    teacherId: string,
+    activityId: string,
+    dto: CompleteResearchDto,
+  ) {
+    const campusIds = await this.teacherCampusIds(teacherId);
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+      const completed = await tx.researchActivity.updateMany({
+        where: {
+          id: activityId,
+          organizerId: teacherId,
+          campusId: { in: campusIds },
+          startAt: { lte: now },
+          status: "open",
+          attendanceTakenAt: null,
+        },
+        data: { status: "completed", attendanceTakenAt: now },
+      });
+      if (!completed.count) {
+        throw new ConflictException(
+          "仅组织者可在活动开始后点名，活动状态变化请刷新",
+        );
+      }
+      const registered = await tx.researchParticipant.findMany({
+        where: { activityId, status: { not: "cancelled" } },
+        select: { teacherId: true },
+      });
+      checkAttendance(
+        registered.map((row) => row.teacherId),
+        dto,
+      );
+      // A checked roster uses attended for present, registered for absent;
+      // cancelled registrations do not contribute to either count.
+      await tx.researchParticipant.updateMany({
+        where: { activityId, teacherId: { in: dto.attendedIds } },
+        data: { status: "attended" },
+      });
+      await tx.researchParticipant.updateMany({
+        where: { activityId, teacherId: { in: dto.absentIds } },
+        data: { status: "registered" },
+      });
+      await this.audit.log(
+        {
+          userId: teacherId,
+          action: "teacher.researchActivity.attendance",
+          targetType: "ResearchActivity",
+          targetId: activityId,
+          detail: { attendedIds: dto.attendedIds, absentIds: dto.absentIds },
+        },
+        tx,
+      );
+      return tx.researchActivity.findUniqueOrThrow({
+        where: { id: activityId },
+        include: RESEARCH_ACTIVITY_INCLUDE,
+      });
     });
-    await this.audit.log({
-      userId: teacherId,
-      action: "teacher.researchActivity.participation",
-      targetType: "ResearchActivity",
-      targetId: activityId,
-      detail: { status: dto.status },
-    });
-
     return { data: this.researchActivityView(updated, teacherId) };
   }
 
@@ -626,14 +784,16 @@ export class TeacherService {
 
     await this.assertTeacherClass(teacherId, student.classId);
 
+    if (!dto.title.trim() || !dto.content.trim())
+      throw new BadRequestException("请填写标题和反馈内容");
     const record = await this.prisma.growthRecord.create({
       data: {
         studentId,
         teacherId,
         type: GrowthRecordType.teacher_feedback,
-        title: dto.title,
-        content: dto.content,
-        visibleToParent: dto.visibleToParent ?? true,
+        title: dto.title.trim(),
+        content: dto.content.trim(),
+        visibleToParent: dto.visibleToParent ?? false,
         happenedAt: dto.happenedAt ? new Date(dto.happenedAt) : new Date(),
       },
     });
@@ -654,11 +814,12 @@ export class TeacherService {
 
   async homework(teacherId: string) {
     const homework = await this.prisma.homeworkAssignment.findMany({
-      where: { teacherId },
+      where: { teacherId, class: { teacherId } },
       orderBy: { createdAt: "desc" },
       include: {
         class: { select: { id: true, name: true } },
         submissions: {
+          where: { student: { class: { teacherId } } },
           include: {
             student: {
               select: {
@@ -763,112 +924,116 @@ export class TeacherService {
     return {
       data: notices.map(({ receipts, ...notice }) => ({
         ...notice,
-        receiptSummary: this.noticeReceiptSummary(receipts),
+        receiptSummary: this.noticeReceiptSummary(
+          receipts,
+          notice.requiresConfirmation,
+        ),
       })),
     };
   }
 
-  async createNotice(teacherId: string, dto: CreateNoticeDto) {
-    await this.assertTeacherClass(teacherId, dto.classId);
+  async noticeAudience(teacherId: string, classId: string) {
+    const { preview } = await loadNoticeAudience(
+      this.prisma,
+      teacherId,
+      classId,
+    );
+    return { data: preview };
+  }
 
+  async createNotice(teacherId: string, dto: CreateNoticeDto) {
     const title = dto.title.trim();
     const content = dto.content.trim();
     if (!title || !content) {
       throw new BadRequestException("Notice title and content are required");
     }
-
-    const students = await this.prisma.student.findMany({
-      where: {
-        classId: dto.classId,
-        status: StudentStatus.active,
-      },
-      select: {
-        id: true,
-        guardians: {
-          where: {
-            status: "active",
-            canReceiveNotice: true,
-            parent: {
-              status: UserStatus.active,
-            },
-          },
-          select: {
-            parentId: true,
-          },
-        },
-      },
-    });
-
-    const recipients = students.flatMap((student) =>
-      student.guardians.map((guardian) => ({
-        studentId: student.id,
-        parentId: guardian.parentId,
-      })),
-    );
-    const unboundStudentCount = students.filter(
-      (student) => student.guardians.length === 0,
-    ).length;
-
-    if (recipients.length === 0) {
-      throw new BadRequestException(
-        "No active guardians available for this class",
-      );
+    // Older clients used task for a notice that needed acknowledgement.
+    if (dto.kind === "task" && dto.requiresConfirmation === false) {
+      throw new BadRequestException("旧版任务需要家长确认");
+    }
+    const requiresConfirmation =
+      dto.kind === "task" || dto.requiresConfirmation === true;
+    if (dto.dueAt && !requiresConfirmation) {
+      throw new BadRequestException("普通通知无需设置确认截止时间");
     }
 
-    const notice = await this.prisma.$transaction(async (transaction) => {
-      const created = await transaction.notice.create({
-        data: {
-          classId: dto.classId,
+    const notice = await this.prisma.$transaction(
+      async (transaction) => {
+        const { preview, recipients } = await loadNoticeAudience(
+          transaction,
           teacherId,
-          kind: dto.kind,
-          title,
-          content,
-          dueAt: dto.dueAt ? new Date(dto.dueAt) : null,
-          unboundStudentCount,
-          receipts: {
-            create: recipients,
-          },
-        },
-        include: {
-          class: {
-            select: {
-              id: true,
-              name: true,
-            },
-          },
-          receipts: {
-            select: {
-              viewedAt: true,
-              confirmedAt: true,
-            },
-          },
-        },
-      });
-
-      await this.audit.log(
-        {
-          userId: teacherId,
-          action: "teacher.notice.publish",
-          targetType: "Notice",
-          targetId: created.id,
-          detail: {
+          dto.classId,
+        );
+        if (
+          dto.audienceVersion !== undefined &&
+          dto.audienceVersion !== preview.version
+        ) {
+          throw new ConflictException("接收范围已变化，请重新核对后发布");
+        }
+        if (!recipients.length)
+          throw new BadRequestException("当前班级没有可接收通知的家长");
+        // The existing column stores total uncovered students, regardless of reason.
+        const unboundStudentCount = preview.excluded.length;
+        const created = await transaction.notice.create({
+          data: {
             classId: dto.classId,
-            kind: dto.kind,
-            recipientCount: recipients.length,
+            teacherId,
+            kind: "notice",
+            requiresConfirmation,
+            title,
+            content,
+            dueAt: dto.dueAt ? new Date(dto.dueAt) : null,
             unboundStudentCount,
+            receipts: {
+              create: recipients,
+            },
           },
-        },
-        transaction,
-      );
+          include: {
+            class: {
+              select: {
+                id: true,
+                name: true,
+              },
+            },
+            receipts: {
+              select: {
+                viewedAt: true,
+                confirmedAt: true,
+              },
+            },
+          },
+        });
 
-      return created;
-    });
+        await this.audit.log(
+          {
+            userId: teacherId,
+            action: "teacher.notice.publish",
+            targetType: "Notice",
+            targetId: created.id,
+            detail: {
+              classId: dto.classId,
+              kind: created.kind,
+              requiresConfirmation,
+              recipientCount: recipients.length,
+              unboundStudentCount,
+            },
+          },
+          transaction,
+        );
+
+        return created;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
 
     const { receipts, ...noticeData } = notice;
     return {
       data: {
         ...noticeData,
-        receiptSummary: this.noticeReceiptSummary(receipts),
+        receiptSummary: this.noticeReceiptSummary(
+          receipts,
+          noticeData.requiresConfirmation,
+        ),
       },
     };
   }
@@ -910,12 +1075,16 @@ export class TeacherService {
       throw new NotFoundException("Notice not found");
     }
 
-    const summary = this.noticeReceiptSummary(notice.receipts);
+    const summary = this.noticeReceiptSummary(
+      notice.receipts,
+      notice.requiresConfirmation,
+    );
     return {
       data: {
         notice: {
           id: notice.id,
           kind: notice.kind,
+          requiresConfirmation: notice.requiresConfirmation,
           title: notice.title,
           content: notice.content,
           dueAt: notice.dueAt,
@@ -952,6 +1121,7 @@ export class TeacherService {
           select: {
             id: true,
             teacherId: true,
+            classId: true,
             title: true,
           },
         },
@@ -970,6 +1140,13 @@ export class TeacherService {
 
     if (submission.homework.teacherId !== teacherId) {
       throw new ForbiddenException("Cannot update another teacher homework");
+    }
+
+    await this.assertTeacherClass(teacherId, submission.homework.classId);
+    if (submission.revision !== dto.revision) {
+      throw new ConflictException(
+        "作业已重新提交，请核对最新版本，评语草稿已保留",
+      );
     }
 
     if (dto.status !== HomeworkStatus.reviewed) {
@@ -992,6 +1169,9 @@ export class TeacherService {
       const result = await transaction.homeworkSubmission.updateMany({
         where: {
           id: submissionId,
+          revision: dto.revision,
+          homework: { class: { teacherId } },
+          student: { class: { teacherId } },
           status: HomeworkStatus.submitted,
         },
         data: {
@@ -1002,7 +1182,9 @@ export class TeacherService {
       });
 
       if (result.count === 0) {
-        throw new BadRequestException("Homework status has changed");
+        throw new ConflictException(
+          "作业版本、状态或带班权限有变化，请重新核对",
+        );
       }
 
       await transaction.growthRecord.create({
@@ -1063,6 +1245,7 @@ export class TeacherService {
     const conversations = await this.prisma.conversation.findMany({
       where: {
         teacherId,
+        student: { class: { teacherId } },
         OR: activeBindings.map((binding) => ({
           studentId: binding.studentId,
           parentId: binding.parentId,
@@ -1105,25 +1288,9 @@ export class TeacherService {
   }
 
   async conversationMessages(teacherId: string, conversationId: string) {
-    await this.assertTeacherConversation(teacherId, conversationId);
-
-    await this.prisma.message.updateMany({
-      where: {
-        conversationId,
-        senderId: { not: teacherId },
-        readAt: null,
-      },
-      data: {
-        readAt: new Date(),
-      },
-    });
-
-    const messages = await this.prisma.message.findMany({
-      where: { conversationId },
-      orderBy: { createdAt: "asc" },
-    });
-
-    return { data: messages };
+    return this.prisma.$transaction((tx) =>
+      readConversation(tx, conversationId, { teacherId }),
+    );
   }
 
   async sendMessage(
@@ -1131,11 +1298,10 @@ export class TeacherService {
     conversationId: string,
     dto: SendTeacherMessageDto,
   ) {
-    await this.assertTeacherConversation(teacherId, conversationId);
-
     const input = await prepareMessageInput(this.prisma, teacherId, dto);
 
     const message = await this.prisma.$transaction(async (transaction) => {
+      await lockActiveConversation(transaction, conversationId, { teacherId });
       const created = await transaction.message.create({
         data: {
           conversationId,
@@ -1155,13 +1321,10 @@ export class TeacherService {
     return { data: message };
   }
 
-  private async assertOwnedLessonPlan(
-    teacherId: string,
-    lessonPlanId: string,
-  ) {
+  private async assertOwnedLessonPlan(teacherId: string, lessonPlanId: string) {
     const lessonPlan = await this.prisma.lessonPlan.findFirst({
       where: { id: lessonPlanId, teacherId },
-      select: { id: true, classId: true, publishedAt: true },
+      select: { id: true, classId: true, publishedAt: true, taughtAt: true },
     });
 
     if (!lessonPlan) {
@@ -1196,22 +1359,7 @@ export class TeacherService {
   ) {
     const activity = await this.prisma.researchActivity.findFirst({
       where: { id: activityId, organizerId: teacherId },
-      select: { id: true, startAt: true, endAt: true },
-    });
-    if (!activity) {
-      throw new NotFoundException("Research activity not found");
-    }
-    return activity;
-  }
-
-  private async assertVisibleResearchActivity(
-    teacherId: string,
-    activityId: string,
-  ) {
-    const campusIds = await this.teacherCampusIds(teacherId);
-    const activity = await this.prisma.researchActivity.findFirst({
-      where: { id: activityId, campusId: { in: campusIds } },
-      select: { id: true, status: true },
+      select: { id: true, startAt: true, endAt: true, attendanceTakenAt: true },
     });
     if (!activity) {
       throw new NotFoundException("Research activity not found");
@@ -1235,13 +1383,19 @@ export class TeacherService {
     const participation = activity.participants.find(
       (item) => item.teacherId === teacherId,
     );
+    const registered = activity.participants.filter(
+      (item) => item.status !== "cancelled",
+    );
+    const attended = registered.filter((item) => item.status === "attended");
     return {
       ...activity,
       isOrganizer: activity.organizerId === teacherId,
       myParticipationStatus: participation?.status ?? null,
-      participantCount: activity.participants.filter(
-        (item) => item.status !== ResearchParticipationStatus.cancelled,
-      ).length,
+      participantCount: registered.length,
+      attendedCount: activity.attendanceTakenAt ? attended.length : null,
+      absentCount: activity.attendanceTakenAt
+        ? registered.length - attended.length
+        : null,
     };
   }
 
@@ -1316,36 +1470,6 @@ export class TeacherService {
     }
   }
 
-  private async assertTeacherConversation(
-    teacherId: string,
-    conversationId: string,
-  ) {
-    const conversation = await this.prisma.conversation.findFirst({
-      where: {
-        id: conversationId,
-        teacherId,
-      },
-      select: { id: true, studentId: true, parentId: true },
-    });
-
-    if (!conversation) {
-      throw new NotFoundException("Conversation not found");
-    }
-
-    const activeBinding = await this.prisma.studentGuardian.findFirst({
-      where: {
-        studentId: conversation.studentId,
-        parentId: conversation.parentId,
-        status: "active",
-      },
-      select: { id: true },
-    });
-
-    if (!activeBinding) {
-      throw new NotFoundException("Conversation not found");
-    }
-  }
-
   private async unreadCount(conversationId: string, userId: string) {
     return this.prisma.message.count({
       where: {
@@ -1361,6 +1485,7 @@ export class TeacherService {
       viewedAt: Date | null;
       confirmedAt: Date | null;
     }>,
+    requiresConfirmation: boolean,
   ) {
     const totalCount = receipts.length;
     const viewedCount = receipts.filter((receipt) => receipt.viewedAt).length;
@@ -1372,7 +1497,7 @@ export class TeacherService {
       totalCount,
       viewedCount,
       confirmedCount,
-      pendingCount: totalCount - confirmedCount,
+      pendingCount: requiresConfirmation ? totalCount - confirmedCount : 0,
     };
   }
 
@@ -1397,5 +1522,4 @@ export class TeacherService {
       },
     } satisfies Prisma.ClassSelect;
   }
-
 }

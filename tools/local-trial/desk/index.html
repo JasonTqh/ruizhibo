@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>锐之博 · 本地验收</title>
+    <link rel="stylesheet" href="/desk.css" />
+    <script defer src="/desk.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg
+            width="35"
+            height="35"
+            viewBox="0 0 36 36"
+            fill="none"
+            aria-hidden="true"
+          >
+            <rect width="36" height="36" rx="11" fill="#195944" />
+            <path
+              d="M7 11c4 0 7 1 10 4v13c-3-3-6-4-10-4zM29 11c-4 0-7 1-10 4v13c3-3 6-4 10-4z"
+              fill="#d2f0c3"
+            />
+            <circle cx="18" cy="9" r="3.2" fill="#ffd683" /></svg
+          >锐之博<span>本地验收</span>
+        </div>
+        <div class="access">
+          <span id="server" role="status">正在连接本机</span
+          ><a
+            class="admin"
+            href="/admin-login.html"
+            target="_blank"
+            rel="noopener"
+            >管理后台 ↗</a
+          >
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <aside class="cases box">
+        <div class="progress">
+          <div class="title-row">
+            <h1>验收清单</h1>
+            <button id="export">导出记录 ↓</button>
+          </div>
+          <div class="meter"><i id="ok"></i><i id="review"></i></div>
+          <div class="spread">
+            <small id="total"></small><small id="pending"></small>
+          </div>
+        </div>
+        <nav aria-label="选择验收项" id="steps"></nav>
+      </aside>
+      <section class="device" aria-label="本地应用">
+        <div class="switch">
+          <div class="tabs">
+            <button id="teacher" aria-pressed="true">企业端</button
+            ><button id="parent" aria-pressed="false">家长端</button>
+          </div>
+          <button id="back" title="返回当前小程序的上一页">‹ 返回上页</button
+          ><button id="reset" title="返回身份列表，保留已提交的数据">
+            切换身份 ↻
+          </button>
+        </div>
+        <div class="screens">
+          <iframe
+            id="app-teacher"
+            title="企业端测试"
+            src="http://127.0.0.1:56172/"
+          ></iframe>
+          <iframe id="app-parent" title="家长端测试" hidden></iframe>
+        </div>
+      </section>
+      <section class="guide">
+        <div class="box task">
+          <div class="spread">
+            <span id="number"></span>
+            <div class="pair">
+              <button id="prev" aria-label="上一项">‹</button
+              ><button id="next" aria-label="下一项">›</button>
+            </div>
+          </div>
+          <h2 id="topic"></h2>
+          <div class="who" id="who"></div>
+          <h3>操作步骤</h3>
+          <p id="action"></p>
+          <button id="simulate" aria-pressed="false" hidden></button>
+          <div id="workflow-preview" hidden>
+            <label for="workflow-time">模拟时刻</label>
+            <select id="workflow-time">
+              <option value="">当前北京时间</option>
+              <option>16:10</option>
+              <option>17:10</option>
+              <option>18:20</option>
+              <option>20:40</option>
+            </select>
+            <small>只改变流程展示时间。确认打卡仍会写入本地测试库。</small>
+          </div>
+          <h3>预期结果</h3>
+          <p id="expect"></p>
+          <div class="line"></div>
+          <label for="note">验收备注</label>
+          <textarea
+            id="note"
+            rows="2"
+            maxlength="1200"
+            placeholder="记录问题或修改建议，仅保存在此浏览器"
+          ></textarea>
+          <div class="buttons">
+            <button id="issue">需调整</button
+            ><button id="pass">通过并继续 →</button>
+          </div>
+          <div class="spread status">
+            <small id="state"></small><button id="undo">撤销标记</button>
+          </div>
+        </div>
+        <div class="box tools">
+          <h3>微信开发者工具</h3>
+          <p id="mode">仅使用本地模拟数据。请勿上传测试包。</p>
+          <div class="buttons">
+            <button data-project="teacher">打开企业端</button
+            ><button data-project="parent">打开家长端</button>
+          </div>
+          <small id="tools-msg" role="status"></small>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

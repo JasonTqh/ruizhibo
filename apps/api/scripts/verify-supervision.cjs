@@ -18,7 +18,11 @@ async function main() {
   assert((await validate(plainToInstance(UpdateTeacherDto, {managedCampusIds:['A','A']}))).length);
   try {
     await prisma.$transaction(async tx => {
-      const db = new Proxy(tx, { get(target,key) { return key === '$transaction' ? ops => Promise.all(ops) : target[key]; } });
+      // Reuse the outer rollback for array and interactive transaction calls.
+      const db = new Proxy(tx, { get(target,key) {
+        if (key !== '$transaction') return target[key];
+        return ops => typeof ops === 'function' ? ops(tx) : Promise.all(ops);
+      }});
       const audit = {log: async () => {}};
       const service = new SupervisionService(db);
       const teacherService = new TeacherService(db, audit, {});
@@ -38,7 +42,7 @@ async function main() {
       const draft = await plan(ca.id,author.id,'draft',new Date());
       const unproven = await plan(ca.id,author.id,'archived');
       const outside = await plan(cb.id,ordinary.id,'published',new Date());
-      const record = await tx.teachingRecord.create({data:{classId:ca.id,teacherId:author.id,date:new Date('2026-10-26T23:30:00Z'),course:'课后记录',content:'内容',tags:[`lesson-plan:${published.id}`]}});
+      const record = await tx.teachingRecord.create({data:{classId:ca.id,teacherId:author.id,date:new Date('2026-10-26T23:30:00Z'),course:'课后记录',content:'内容',lessonPlanId:published.id}});
       await tx.teachingRecord.create({data:{classId:cb.id,teacherId:ordinary.id,date:new Date(),course:'外校区',content:'内容'}});
       const context = (await service.context(lead.id)).data;
       assert.deepEqual(context.campuses.map(c=>c.id),[a.id]);

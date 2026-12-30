@@ -44,32 +44,74 @@
   border-radius: 13px;
 }
 
-.notice-kind-switch {
-  padding: 6px;
-  background: #eef1ef;
+.notices-card .form-input {
+  height: 88px;
+}
+
+.notices-card .form-textarea {
+  height: 180px;
+}
+
+.notices-card .form-textarea .taro-textarea {
+  box-sizing: border-box;
+  height: 100%;
+  min-height: 0;
+  background: transparent;
+  resize: none;
+}
+
+.notice-confirm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 24px;
+  padding: 20px;
+  background: #f1f6f3;
   border-radius: 14px;
 }
 
-.notice-kind-switch .kind-button {
-  border: 0;
-  border-radius: 10px;
+.notice-confirm-title {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 26px;
+  font-weight: 600;
+  color: #243a32;
 }
 
-.notice-kind-switch .kind-button-active {
-  background: #2b7c5e;
-  box-shadow: 0 4px 12px rgba(43, 124, 94, 0.18);
+.notice-confirm-switch,
+.notice-kind-badge,
+.receipt-status {
+  flex-shrink: 0;
 }
 
-.notices-card .form-actions button {
+.notices-card .form-actions {
+  flex-direction: column;
+}
+
+.notices-card .form-actions .notice-publish,
+.notices-card .form-actions .secondary-button {
+  flex: none;
+  width: 100%;
+  margin: 0;
   min-height: 76px;
   border-radius: 13px;
+}
+
+.notices-card .notice-publish {
+  background: #2b7c5e;
+  color: #fff;
 }
 
 .notices-card > .row {
   padding: 0 0 8px;
 }
 
-.notices-card > .row button {
+.notices-card > .row .title {
+  margin-bottom: 0;
+}
+
+.notices-card > .row .notice-refresh {
   margin: 0;
   color: #2c785d;
   background: #f5faf7;
@@ -99,21 +141,29 @@
 
 .receipt-summary {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   padding: 16px;
   background: #eef5f1;
   border-radius: 12px;
+  text-align: center;
+}
+
+.receipt-summary.with-confirmation,
+.receipt-filters.with-confirmation {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .receipt-summary-text {
   box-sizing: border-box;
   padding: 5px 8px;
   color: #486158;
-  font-size: 20px;
+  font-size: 22px;
 }
 
 .notice-card-actions .secondary-button {
+  width: 100%;
+  margin: 0;
   border-radius: 12px;
 }
 
@@ -125,4 +175,43 @@
 
 .receipt-row {
   align-items: center;
+}
+
+.receipt-person-name {
+  overflow-wrap: anywhere;
+}
+
+.notice-coverage {
+  display: flex;
+  flex-direction: column;
+  padding: 22px;
+  border-radius: 16px;
+  color: #21664c;
+  background: #edf7f1;
+  font-size: 24px;
+  line-height: 1.75;
+}
+.coverage-detail {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  color: #7f512d;
+}
+.receipt-filters {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 12px 0;
+  text-align: center;
+  .receipt-filter {
+    font-size: 22px;
+    padding: 12px;
+    border-radius: 12px;
+    background: #f3f4f1;
+  }
+  .selected {
+    background: #23684e;
+    color: #fff;
+  }
 }

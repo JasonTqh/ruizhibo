@@ -21,6 +21,11 @@ import {
   parseBusinessDate,
 } from "../common/business-date";
 import { assertOwnedFileAssetUrls } from "../files/file-asset-policy";
+import {
+  assertCurrentClass,
+  lockStudentDay,
+  inCareIds,
+} from "../pickup/student-day-lock";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   BatchMealCareDto,
@@ -36,18 +41,15 @@ import {
 } from "./dto/care-record.dto";
 import { AdminCareQueryDto } from "./dto/admin-care-query.dto";
 
-const CARE_RECORD_INCLUDE = Prisma.validator<Prisma.StudentCareRecordInclude>()({
-  teacher: { select: { id: true, name: true } },
-});
+const CARE_RECORD_INCLUDE = Prisma.validator<Prisma.StudentCareRecordInclude>()(
+  {
+    teacher: { select: { id: true, name: true } },
+  },
+);
 
 type CareRecordView = Prisma.StudentCareRecordGetPayload<{
   include: typeof CARE_RECORD_INCLUDE;
 }>;
-
-type CareClient = Pick<
-  Prisma.TransactionClient,
-  "attendanceEvent" | "pickupRecord" | "studentCareRecord" | "$executeRaw"
->;
 
 @Injectable()
 export class CareService {
@@ -63,6 +65,7 @@ export class CareService {
       select: {
         id: true,
         name: true,
+        campus: { select: { name: true } },
         students: {
           where: { status: StudentStatus.active },
           orderBy: { createdAt: "asc" },
@@ -136,6 +139,7 @@ export class CareService {
       return {
         id: klass.id,
         name: klass.name,
+        campus: klass.campus,
         summary: this.summarizeClass(students),
         students,
       };
@@ -161,10 +165,6 @@ export class CareService {
       dto.photoUrls,
     );
     return this.prisma.$transaction(async (tx) => {
-      await this.lockCareFact(
-        tx,
-        `meal:${studentId}:${businessDateKey(prepared.serviceDate)}:${dto.slot}`,
-      );
       await this.assertCareTiming(
         tx,
         studentId,
@@ -206,7 +206,9 @@ export class CareService {
       await this.audit.log(
         {
           userId: teacherId,
-          action: existing ? "teacher.care.meal.update" : "teacher.care.meal.create",
+          action: existing
+            ? "teacher.care.meal.update"
+            : "teacher.care.meal.create",
           targetType: "StudentCareRecord",
           targetId: record.id,
           detail: { studentId, slot: dto.slot, value: dto.value },
@@ -229,10 +231,6 @@ export class CareService {
       dto.photoUrls,
     );
     return this.prisma.$transaction(async (tx) => {
-      await this.lockCareFact(
-        tx,
-        `rest:${studentId}:${businessDateKey(prepared.serviceDate)}`,
-      );
       await this.assertCareTiming(
         tx,
         studentId,
@@ -273,7 +271,9 @@ export class CareService {
       await this.audit.log(
         {
           userId: teacherId,
-          action: existing ? "teacher.care.rest.update" : "teacher.care.rest.create",
+          action: existing
+            ? "teacher.care.rest.update"
+            : "teacher.care.rest.create",
           targetType: "StudentCareRecord",
           targetId: record.id,
           detail: {
@@ -351,6 +351,7 @@ export class CareService {
         dto.studentIds,
         serviceDate,
         happenedAt,
+        dto.date,
       );
       const existing = await tx.studentCareRecord.findMany({
         where: {
@@ -409,6 +410,7 @@ export class CareService {
         dto.studentIds,
         serviceDate,
         happenedAt,
+        dto.date,
       );
       const existing = await tx.studentCareRecord.findMany({
         where: {
@@ -466,6 +468,7 @@ export class CareService {
         dto.studentIds,
         serviceDate,
         happenedAt,
+        dto.date,
       );
       await tx.studentCareRecord.createMany({
         data: dto.studentIds.map((studentId) => ({
@@ -670,7 +673,11 @@ export class CareService {
     studentIds: string[],
     serviceDate: Date,
     happenedAt: Date,
+    date?: string,
   ) {
+    if (date && date !== businessDateKey(serviceDate)) {
+      throw new ConflictException("业务日期已变化，请刷新后再填写今日记录");
+    }
     const klass = await tx.class.findFirst({
       where: { id: classId, teacherId },
       select: { id: true },
@@ -687,7 +694,9 @@ export class CareService {
     if (students.length !== studentIds.length) {
       throw new NotFoundException("部分学生不存在、不在当前班级或已停用");
     }
-    const [absences, laterLeaves] = await Promise.all([
+    await lockStudentDay(tx, studentIds, serviceDate);
+    await assertCurrentClass(tx, teacherId, classId, studentIds);
+    const [absences, present] = await Promise.all([
       tx.attendanceEvent.findMany({
         where: {
           studentId: { in: studentIds },
@@ -696,34 +705,28 @@ export class CareService {
         },
         select: { studentId: true },
       }),
-      tx.pickupRecord.findMany({
-        where: {
-          studentId: { in: studentIds },
-          serviceDate,
-          type: PickupEventType.left_center,
-          happenedAt: { lt: happenedAt },
-        },
-        select: { studentId: true },
-      }),
+      inCareIds(tx, studentIds, classId, serviceDate, happenedAt),
     ]);
     if (absences.length) {
       throw new ConflictException(
         "批量记录包含今日已请假/缺勤的学生，未写入任何生活记录",
       );
     }
-    if (laterLeaves.length) {
+    if (present.size !== studentIds.length) {
       throw new ConflictException(
-        "批量记录包含已离店学生，未写入任何生活记录",
+        "批量记录包含未到店或已离店学生，未写入任何生活记录",
       );
     }
   }
 
   private async assertCareTiming(
-    client: CareClient,
+    client: Prisma.TransactionClient,
     studentId: string,
     serviceDate: Date,
     happenedAt: Date,
   ) {
+    // Single edits and class batches must not both create the same missing fact.
+    await lockStudentDay(client, [studentId], serviceDate);
     const [absence, leave] = await Promise.all([
       client.attendanceEvent.findFirst({
         where: {
@@ -744,9 +747,7 @@ export class CareService {
       }),
     ]);
     if (absence) {
-      throw new ConflictException(
-        "该学生今天已登记缺勤，不能添加生活记录",
-      );
+      throw new ConflictException("该学生今天已登记缺勤，不能添加生活记录");
     }
     if (leave && happenedAt > leave.happenedAt) {
       throw new ConflictException(
@@ -786,11 +787,13 @@ export class CareService {
     return {
       meal: {
         snack:
-          mealRecords.find((record) => record.mealSlot === CareMealSlot.snack) ??
-          null,
+          mealRecords.find(
+            (record) => record.mealSlot === CareMealSlot.snack,
+          ) ?? null,
         dinner:
-          mealRecords.find((record) => record.mealSlot === CareMealSlot.dinner) ??
-          null,
+          mealRecords.find(
+            (record) => record.mealSlot === CareMealSlot.dinner,
+          ) ?? null,
       },
       water: {
         count: waterRecords.reduce(
@@ -928,8 +931,7 @@ export class CareService {
       throw new BadRequestException("开始日期不能晚于结束日期");
     }
     const dayCount =
-      Math.floor((to.getTime() - from.getTime()) / (24 * 60 * 60 * 1000)) +
-      1;
+      Math.floor((to.getTime() - from.getTime()) / (24 * 60 * 60 * 1000)) + 1;
     if (dayCount > 31) {
       throw new BadRequestException("生活照护记录查询范围不能超过 31 天");
     }

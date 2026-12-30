@@ -1,4 +1,4 @@
 export default definePageConfig({
-  navigationBarTitleText: "今日报告",
+  navigationBarTitleText: "托管记录",
   enablePullDownRefresh: true,
 });

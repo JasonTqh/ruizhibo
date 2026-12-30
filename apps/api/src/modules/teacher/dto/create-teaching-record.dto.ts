@@ -7,6 +7,15 @@ import {
 } from "class-validator";
 
 export class CreateTeachingRecordDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  lessonPlanId?: string;
+
+  @IsOptional()
+  @IsDateString()
+  planUpdatedAt?: string;
+
   @IsString()
   classId!: string;
 

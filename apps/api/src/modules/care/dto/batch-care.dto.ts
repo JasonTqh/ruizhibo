@@ -10,6 +10,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -18,6 +19,10 @@ import {
 import { MEAL_VALUES, REST_VALUES } from "./care-record.dto";
 
 abstract class BatchCareDto {
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  date?: string;
+
   @IsString()
   @MinLength(1)
   classId!: string;

@@ -247,16 +247,7 @@ export class AdminService {
     const positions = normalizeTeacherPositions(dto.teacherPositions, dto.teacherPosition);
     await this.validateManagedCampuses(positions, dto.managedCampusIds);
     const assignTraining = dto.assignTraining !== false;
-    if (assignTraining && dto.status !== UserStatus.active) {
-      throw new BadRequestException("停用状态的教师不能同时布置培训");
-    }
-    if (assignTraining && (!dto.campusId || !dto.mentorId)) {
-      throw new BadRequestException("布置新教师培训时必须选择校区和带教负责人");
-    }
-    if (assignTraining) {
-      await this.assertCampusExists(dto.campusId!);
-      await this.trainingAssignments.assertCanAssign(actorId, dto.campusId!);
-    }
+    if (assignTraining && dto.status === UserStatus.disabled) throw new BadRequestException("停用账号不能同时布置培训");
 
     const teacher = await this.prisma.$transaction(async (tx) => {
       const created = await tx.user.create({
@@ -265,8 +256,9 @@ export class AdminService {
           name: dto.name,
           phone: dto.phone,
           status: dto.status ?? UserStatus.active,
-          employmentStatus: TeacherEmploymentStatus.employed,
-          managedCampuses: { connect: (dto.managedCampusIds ?? []).map((id) => ({ id })) },
+          employmentStatus: TeacherEmploymentStatus.prehire,
+          onboarding: { create: { source: "admin" } },
+          managedCampuses: { connect: [] },
           teacherPosition: dto.teacherPosition ?? null,
           teacherPositions: normalizeTeacherPositions(
             dto.teacherPositions,
@@ -276,15 +268,7 @@ export class AdminService {
         select: userSummarySelect,
       });
       if (assignTraining) {
-        await this.trainingAssignments.createNewTeacherAssignmentInTransaction(
-          tx,
-          {
-            actorId,
-            teacherId: created.id,
-            campusId: dto.campusId!,
-            mentorId: dto.mentorId!,
-          },
-        );
+        await this.trainingAssignments.createCentralOnboardingInTransaction(tx, created.id, actorId);
       }
       return created;
     });
@@ -351,10 +335,18 @@ export class AdminService {
       data.employmentStatus = dto.employmentStatus;
     }
 
-    const teacher = await this.prisma.user.update({
-      where: { id },
-      data,
-      select: userSummarySelect,
+    const teacher = await this.prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`training:${id}`}))`;
+      const updated = await tx.user.update({ where: { id }, data, select: userSummarySelect });
+      if (updated.status === "disabled" || updated.employmentStatus === "resigned") {
+        await tx.teacherOnboarding.updateMany({ where: { teacherId: id, stage: { not: "withdrawn" } }, data: { stage: "suspended" } });
+        if (await tx.teacherOnboarding.count({ where: { teacherId: id } })) {
+          await tx.teacherPlacement.updateMany({ where: { teacherId: id, endedAt: null }, data: { endedAt: new Date() } });
+          await tx.class.updateMany({ where: { teacherId: id }, data: { teacherId: null } });
+          await tx.user.update({ where: { id }, data: { managedCampuses: { set: [] } } });
+        }
+      }
+      return updated;
     });
 
     await this.trainingAssignments.handleTeacherAccountChange({
@@ -401,6 +393,9 @@ export class AdminService {
       trainingPracticalChecks,
       trainingSafetyActions,
       trainingPermissionGrants,
+      onboardingInvitations,
+      onboardingPlacements,
+      onboardingInvitationUses,
     ] = await Promise.all([
       this.prisma.class.count({ where: { teacherId: id } }),
       this.prisma.attendanceEvent.count({ where: { teacherId: id } }),
@@ -425,6 +420,9 @@ export class AdminService {
       this.prisma.trainingPracticalCheck.count({ where: { reviewerId: id } }),
       this.prisma.trainingSafetyRecord.count({ where: { actorId: id } }),
       this.prisma.trainingPermissionGrant.count({ where: { userId: id } }),
+      this.prisma.teacherInvitation.count({ where: { createdById: id } }),
+      this.prisma.teacherPlacement.count({ where: { OR: [{ teacherId: id }, { createdById: id }] } }),
+      this.prisma.teacherInvitationUse.count({ where: { teacherId: id } }),
     ]);
     return {
       data: {
@@ -449,6 +447,9 @@ export class AdminService {
         trainingPracticalChecks,
         trainingSafetyActions,
         trainingPermissionGrants,
+        onboardingInvitations,
+        onboardingPlacements,
+        onboardingInvitationUses,
       },
     };
   }
@@ -483,6 +484,19 @@ export class AdminService {
     const teacher = await this.deleteWithRelationCheck(
       () =>
         this.prisma.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`training:${id}`}))`;
+          const retainedHistory = await Promise.all([
+            tx.trainingAssignment.count({ where: { OR: [{ teacherId: id }, { mentorId: id }, { assignedById: id }] } }),
+            tx.teacherInvitationUse.count({ where: { teacherId: id } }),
+            tx.teacherInvitation.count({ where: { createdById: id } }),
+            tx.teacherPlacement.count({ where: { OR: [{ teacherId: id }, { createdById: id }] } }),
+          ]);
+          const onboarding = await tx.teacherOnboarding.findUnique({ where: { teacherId: id } });
+          if (retainedHistory.some(Boolean) || (onboarding && (onboarding.source !== "admin" || onboarding.qualifiedAt || onboarding.qualifiedAssignmentId || onboarding.onDutyAt))) {
+            throw new ConflictException("该教师已有入职、培训或任职历史，必须保留；请停用账号，不能删除");
+          }
+          // An empty admin-created record with no training or placement is not a historical file.
+          await tx.teacherOnboarding.deleteMany({ where: { teacherId: id } });
           if (force) {
             await tx.class.updateMany({
               where: { teacherId: id },

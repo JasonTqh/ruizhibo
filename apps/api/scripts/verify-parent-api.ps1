@@ -95,14 +95,16 @@ if ($IncludeWrites) {
 
   $notice = Invoke-Api -Method "POST" -Path "/teacher/notices" -Token $teacherToken -Body @{
     classId = $classId
-    kind = "task"
+    kind = "notice"
+    requiresConfirmation = $true
     title = "verify-parent-notice-$suffix"
-    content = "Confirm this task through the parent API"
+    content = "Acknowledge this notice through the parent API"
     dueAt = (Get-Date).AddDays(1).ToString("o")
   } -ExpectedStatus 201
   $parentNotices = Invoke-Api -Method "GET" -Path "/parent/notices" -Token $parentToken
   $receipt = @($parentNotices.Body.data | Where-Object { $_.notice.id -eq $notice.Body.data.id -and $_.student.id -eq $studentId }) | Select-Object -First 1
   Assert-True ($null -ne $receipt) "Fresh notice receipt was not visible to the parent"
+  Assert-True ($receipt.notice.requiresConfirmation -eq $true) "Important notice lost its confirmation flag"
 
   $viewed = Invoke-Api -Method "POST" -Path "/parent/notice-receipts/$($receipt.id)/view" -Token $parentToken -ExpectedStatus 201
   Assert-True ($null -ne $viewed.Body.data.viewedAt) "Notice was not marked viewed"

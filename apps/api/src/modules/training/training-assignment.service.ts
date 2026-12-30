@@ -255,7 +255,9 @@ export class TrainingAssignmentService {
               select: { id: true },
             });
       if (!mentorAuthorized) {
-        throw new BadRequestException("带教负责人不属于所选校区或未获该校区授权");
+        throw new BadRequestException(
+          "带教负责人不属于所选校区或未获该校区授权",
+        );
       }
     }
     const plan = await this.requireOnboardingPlan(tx);
@@ -263,7 +265,8 @@ export class TrainingAssignmentService {
       throw new ConflictException("固定新教师培训计划必须包含且仅包含7门课程");
     }
     const assignedAt = new Date();
-    const dueAt = input.dueAt ?? addNaturalDays(assignedAt, DEFAULT_TRAINING_DAYS);
+    const dueAt =
+      input.dueAt ?? addNaturalDays(assignedAt, DEFAULT_TRAINING_DAYS);
     return this.createOne(tx, {
       actorId: input.actorId,
       teacherId: input.teacherId,
@@ -280,7 +283,10 @@ export class TrainingAssignmentService {
   }
 
   async list(actorId: string, query: TrainingListQueryDto) {
-    const campusFilter = await this.authorizedCampusFilter(actorId, query.campusId);
+    const campusFilter = await this.authorizedCampusFilter(
+      actorId,
+      query.campusId,
+    );
     const now = new Date();
     const currentRounds = await this.prisma.trainingAssignment.groupBy({
       by: ["teacherId"],
@@ -354,41 +360,59 @@ export class TrainingAssignmentService {
           }
         : { id: { in: [] } }),
     };
-    const [participants, completed, learning, overdue, practical, safety, expiring, retraining] =
-      await this.prisma.$transaction([
-        this.prisma.trainingAssignment.count({
-          where: { ...base, status: { not: TrainingAssignmentStatus.terminated } },
-        }),
-        this.prisma.trainingAssignment.count({
-          where: { ...base, status: TrainingAssignmentStatus.completed },
-        }),
-        this.prisma.trainingAssignment.count({
-          where: { ...base, status: TrainingAssignmentStatus.in_progress },
-        }),
-        this.prisma.trainingAssignment.count({
-          where: { ...base, status: { in: activeAssignmentStatuses }, dueAt: { lt: now } },
-        }),
-        this.prisma.trainingAssignmentCourse.findMany({
-          where: {
-            assignment: base,
-            status: TrainingCourseStatus.awaiting_practical,
-          },
-          distinct: ["assignmentId"],
-          select: { assignmentId: true },
-        }),
-        this.prisma.trainingAssignment.count({
-          where: { ...base, status: TrainingAssignmentStatus.awaiting_safety },
-        }),
-        this.prisma.trainingSafetyCredential.count({
-          where: { campusId: campusFilter, status: TrainingSafetyStatus.expiring },
-        }),
-        this.prisma.trainingSafetyCredential.count({
-          where: {
-            campusId: campusFilter,
-            status: TrainingSafetyStatus.retraining_required,
-          },
-        }),
-      ]);
+    const [
+      participants,
+      completed,
+      learning,
+      overdue,
+      practical,
+      safety,
+      expiring,
+      retraining,
+    ] = await this.prisma.$transaction([
+      this.prisma.trainingAssignment.count({
+        where: {
+          ...base,
+          status: { not: TrainingAssignmentStatus.terminated },
+        },
+      }),
+      this.prisma.trainingAssignment.count({
+        where: { ...base, status: TrainingAssignmentStatus.completed },
+      }),
+      this.prisma.trainingAssignment.count({
+        where: { ...base, status: TrainingAssignmentStatus.in_progress },
+      }),
+      this.prisma.trainingAssignment.count({
+        where: {
+          ...base,
+          status: { in: activeAssignmentStatuses },
+          dueAt: { lt: now },
+        },
+      }),
+      this.prisma.trainingAssignmentCourse.findMany({
+        where: {
+          assignment: base,
+          status: TrainingCourseStatus.awaiting_practical,
+        },
+        distinct: ["assignmentId"],
+        select: { assignmentId: true },
+      }),
+      this.prisma.trainingAssignment.count({
+        where: { ...base, status: TrainingAssignmentStatus.awaiting_safety },
+      }),
+      this.prisma.trainingSafetyCredential.count({
+        where: {
+          campusId: campusFilter,
+          status: TrainingSafetyStatus.expiring,
+        },
+      }),
+      this.prisma.trainingSafetyCredential.count({
+        where: {
+          campusId: campusFilter,
+          status: TrainingSafetyStatus.retraining_required,
+        },
+      }),
+    ]);
     return {
       data: {
         participants,
@@ -422,8 +446,7 @@ export class TrainingAssignmentService {
       where: {
         teacherId: assignment.teacherId,
         id: { not: assignment.id },
-        campusId:
-          historyScope === null ? undefined : { in: historyScope },
+        campusId: historyScope === null ? undefined : { in: historyScope },
       },
       orderBy: { assignedAt: "desc" },
       include: assignmentListInclude,
@@ -588,7 +611,9 @@ export class TrainingAssignmentService {
         select: { id: true },
       });
       if (otherActive) {
-        throw new ConflictException("教师已有其他有效培训任务，不能重开当前轮次");
+        throw new ConflictException(
+          "教师已有其他有效培训任务，不能重开当前轮次",
+        );
       }
       const blockingPriorCourses = await tx.trainingAssignmentCourse.count({
         where: {
@@ -642,11 +667,13 @@ export class TrainingAssignmentService {
           startedAt: course.assignment.startedAt ?? new Date(),
         },
       });
+      await tx.teacherOnboarding.updateMany({ where: { teacherId: course.assignment.teacherId, qualifiedAssignmentId: course.assignmentId, stage: { in: ["qualified", "on_duty"] } }, data: { stage: "suspended" } });
       if (course.snapshot.isSafety) {
         await tx.trainingSafetyRecord.create({
           data: {
             teacherId: course.assignment.teacherId,
             campusId: course.assignment.campusId,
+            scope: course.assignment.scope,
             assignmentId: course.assignmentId,
             courseAttemptId: attempt.id,
             actorId,
@@ -658,6 +685,7 @@ export class TrainingAssignmentService {
           where: { teacherId: course.assignment.teacherId },
           update: {
             campusId: course.assignment.campusId,
+            scope: course.assignment.scope,
             status: TrainingSafetyStatus.retraining_required,
             latestRecordId: null,
             validFrom: null,
@@ -666,6 +694,7 @@ export class TrainingAssignmentService {
           create: {
             teacherId: course.assignment.teacherId,
             campusId: course.assignment.campusId,
+            scope: course.assignment.scope,
             status: TrainingSafetyStatus.retraining_required,
           },
         });
@@ -759,7 +788,10 @@ export class TrainingAssignmentService {
             action: "assignment.freeze",
             targetType: "TrainingAssignment",
             targetId: assignment.id,
-            before: { status: assignment.status, dueAt: assignment.dueAt.toISOString() },
+            before: {
+              status: assignment.status,
+              dueAt: assignment.dueAt.toISOString(),
+            },
             after: { status: TrainingAssignmentStatus.frozen },
             reason: "教师账号临时停用",
           },
@@ -812,12 +844,44 @@ export class TrainingAssignmentService {
     }
   }
 
+  async createCentralOnboardingInTransaction(
+    tx: Prisma.TransactionClient,
+    teacherId: string,
+    actorId: string | null,
+  ) {
+    if (process.env.CENTRAL_TRAINING_ENABLED !== "true")
+      throw new ForbiddenException("总部岗前培训暂未开放");
+    await this.lockTeacher(tx, teacherId);
+    const previous = await tx.trainingAssignment.findFirst({
+      where: { teacherId, type: "onboarding" },
+      orderBy: { assignedAt: "desc" },
+    });
+    if (previous) return previous;
+    const plan = await this.requireOnboardingPlan();
+    const assignedAt = new Date();
+    return this.createOne(tx, {
+      teacherId,
+      actorId,
+      campusId: null,
+      mentorId: null,
+      plan,
+      selectedCourses: plan.courses,
+      type: TrainingAssignmentType.onboarding,
+      assignedAt,
+      dueAt: addNaturalDays(assignedAt, 30),
+      sourceAssignmentId: null,
+      alreadyLocked: true,
+      reason: "总部统一岗前七门课程培训",
+    });
+  }
+
   async createSystemSafetyRetraining(input: {
     teacherId: string;
-    campusId: string;
+    campusId: string | null;
     dueAt: Date;
     sourceAssignmentId: string;
   }) {
+    if (input.campusId === null && process.env.CENTRAL_TRAINING_ENABLED !== "true") return null;
     const plan = await this.requireOnboardingPlan();
     const safetyCourses = plan.courses.filter((item) => item.course.isSafety);
     if (safetyCourses.length !== 1) {
@@ -852,9 +916,11 @@ export class TrainingAssignmentService {
     input: {
       actorId: string | null;
       teacherId: string;
-      campusId: string;
+      campusId: string | null;
       mentorId: string | null;
-      plan: Awaited<ReturnType<TrainingAssignmentService["requireOnboardingPlan"]>>;
+      plan: Awaited<
+        ReturnType<TrainingAssignmentService["requireOnboardingPlan"]>
+      >;
       selectedCourses: Awaited<
         ReturnType<TrainingAssignmentService["requireOnboardingPlan"]>
       >["courses"];
@@ -882,6 +948,7 @@ export class TrainingAssignmentService {
       data: {
         teacherId: input.teacherId,
         campusId: input.campusId,
+        scope: input.campusId === null ? "central" : "campus",
         mentorId: input.mentorId,
         planId: input.plan.id,
         type: input.type,
@@ -963,7 +1030,7 @@ export class TrainingAssignmentService {
     assignment: {
       id: string;
       teacherId: string;
-      campusId: string;
+      campusId: string | null;
       status: TrainingAssignmentStatus;
     },
     actorId: string | null,
@@ -1111,9 +1178,11 @@ export class TrainingAssignmentService {
         !teacher ||
         teacher.role !== UserRole.teacher ||
         teacher.status !== UserStatus.active ||
-        teacher.employmentStatus !== TeacherEmploymentStatus.employed
+        teacher.employmentStatus === TeacherEmploymentStatus.resigned
       ) {
-        throw new BadRequestException("只能给在职且已启用的教师布置培训");
+        throw new BadRequestException(
+          "只能给待入职或在职且已启用的教师布置培训",
+        );
       }
       if (
         !actorHasGlobal &&
@@ -1153,7 +1222,9 @@ export class TrainingAssignmentService {
               }),
             );
       if (!mentorAuthorized) {
-        throw new BadRequestException("带教负责人不属于所选校区或未获该校区授权");
+        throw new BadRequestException(
+          "带教负责人不属于所选校区或未获该校区授权",
+        );
       }
     }
   }
@@ -1198,7 +1269,9 @@ export class TrainingAssignmentService {
     return {
       completed,
       total: courses.length,
-      percent: courses.length ? Math.round((completed / courses.length) * 100) : 0,
+      percent: courses.length
+        ? Math.round((completed / courses.length) * 100)
+        : 0,
     };
   }
 

@@ -10,6 +10,7 @@ import {
 } from "@tarojs/components";
 import Taro, { useDidShow } from "@tarojs/taro";
 import { teacherRequest } from "../../api";
+import Attendance from "./attendance";
 import "./index.scss";
 
 const h = React.createElement;
@@ -44,6 +45,7 @@ export default function ResearchPage() {
   const [error, setError] = useState("");
   const [formVisible, setFormVisible] = useState(false);
   const [editingId, setEditingId] = useState("");
+  const [attendanceId, setAttendanceId] = useState("");
   const [expandedId, setExpandedId] = useState("");
   const [form, setForm] = useState(emptyForm);
 
@@ -340,6 +342,16 @@ export default function ResearchPage() {
         activityCard(activity, {
           expanded: expandedId === activity.id,
           busy: busyId === activity.id,
+          marking: attendanceId === activity.id,
+          toggleMarking: () => setAttendanceId(attendanceId === activity.id ? "" : activity.id),
+          saved: (result) => {
+            setAttendanceId("");
+            setExpandedId(activity.id);
+            setScope("mine");
+            setActivities([result]);
+            Taro.showToast({ title: "点名已保存，活动已结束", icon: "success" });
+            void load(type, "mine", false);
+          },
           toggle: () =>
             setExpandedId(expandedId === activity.id ? "" : activity.id),
           edit: () => openEdit(activity),
@@ -563,7 +575,10 @@ function activityCard(activity, actions) {
       View,
       { className: "research-card__meta" },
       h(Text, null, `${activity.organizer?.name || "教师"} 发起`),
-      h(Text, null, `${activity.participantCount} 人参与`),
+      h(Text, null, `${activity.participantCount} 人报名`),
+      activity.attendanceTakenAt
+        ? h(Text, null, `实到 ${activity.attendedCount} 人 · 缺席 ${activity.absentCount} 人`)
+        : null,
       activity.isOrganizer
         ? h(Text, { className: "research-owner" }, "我发起的")
         : null,
@@ -578,11 +593,11 @@ function activityCard(activity, actions) {
             { className: "research-detail__content" },
             activity.description,
           ),
-          h(Text, { className: "research-detail__label" }, "参与教师"),
+          h(Text, { className: "research-detail__label" }, "报名教师"),
           h(
             Text,
             { className: "research-detail__content" },
-            participantNames(activity.participants),
+            participantNames(activity.participants, activity.attendanceTakenAt),
           ),
           h(
             Text,
@@ -591,6 +606,9 @@ function activityCard(activity, actions) {
           ),
         )
       : h(Text, { className: "research-card__preview" }, activity.description),
+    activity.isOrganizer && actions.marking && activity.status === "open" && !activity.attendanceTakenAt
+      ? h(Attendance, { activity, onSaved: actions.saved, onCancel: actions.toggleMarking })
+      : null,
     h(
       View,
       { className: "research-card__actions" },
@@ -599,7 +617,7 @@ function activityCard(activity, actions) {
         { className: "research-button", size: "mini", onClick: actions.toggle },
         actions.expanded ? "收起详情" : "查看详情",
       ),
-      activity.isOrganizer &&
+      activity.isOrganizer && !actions.marking && !activity.attendanceTakenAt &&
         !["completed", "cancelled"].includes(activity.status)
         ? h(
             Button,
@@ -625,7 +643,7 @@ function activityCard(activity, actions) {
             "发布",
           )
         : null,
-      activity.isOrganizer && activity.status === "open"
+      activity.isOrganizer && !actions.marking && !activity.attendanceTakenAt && activity.status === "open"
         ? h(
             Button,
             {
@@ -633,12 +651,12 @@ function activityCard(activity, actions) {
               size: "mini",
               disabled: actions.busy,
               loading: actions.busy,
-              onClick: () => actions.updateActivity("completed"),
+              onClick: actions.toggleMarking,
             },
-            "结束活动",
+            "现场点名",
           )
         : null,
-      activity.isOrganizer && ["draft", "open"].includes(activity.status)
+      activity.isOrganizer && !actions.marking && !activity.attendanceTakenAt && ["draft", "open"].includes(activity.status)
         ? h(
             Button,
             {
@@ -650,7 +668,7 @@ function activityCard(activity, actions) {
             "取消活动",
           )
         : null,
-      !activity.isOrganizer && activity.status === "open"
+      !activity.isOrganizer && !actions.marking && !activity.attendanceTakenAt && activity.status === "open"
         ? h(
             Button,
             {
@@ -737,12 +755,12 @@ function scopeLabel(scope) {
   );
 }
 
-function participantNames(participants = []) {
+function participantNames(participants = [], checked = false) {
   const names = participants
     .filter((item) => item.status !== "cancelled")
     .map(
       (item) =>
-        `${item.teacher?.name || "教师"}${item.status === "attended" ? "（已参加）" : ""}`,
+        `${item.teacher?.name || "教师"}${item.status === "attended" ? "（出席）" : checked ? "（缺席）" : ""}`,
     );
   return names.length ? names.join("、") : "暂无教师报名";
 }

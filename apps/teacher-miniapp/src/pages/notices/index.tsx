@@ -1,15 +1,17 @@
 // @ts-nocheck
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   Button,
   Input,
   Picker,
+  Switch,
   Text,
   Textarea,
   View,
 } from "@tarojs/components";
-import Taro, { useDidShow } from "@tarojs/taro";
+import Taro, { useDidShow, useLoad, useRouter } from "@tarojs/taro";
 import { teacherRequest } from "../../api";
+import { classLabel } from "../../operation-summary";
 import "./index.scss";
 
 const h = React.createElement;
@@ -46,27 +48,32 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : "请求失败，请稍后重试";
 }
 
-function statusText(status) {
-  if (status === "confirmed") return "已确认";
-  if (status === "viewed") return "已查看";
-  return "未查看";
+function receiptStatus(receipt, needsConfirmation) {
+  if (receipt.confirmedAt || receipt.status === "confirmed")
+    return needsConfirmation ? "confirmed" : "viewed";
+  return receipt.viewedAt || receipt.status === "viewed" ? "viewed" : "pending";
 }
 
-function receiptTimeText(receipt) {
-  if (receipt.confirmedAt) {
+function receiptTimeText(receipt, needsConfirmation) {
+  if (needsConfirmation && receipt.confirmedAt) {
     return `确认于 ${formatDateTime(receipt.confirmedAt)}`;
   }
   if (receipt.viewedAt) {
     return `查看于 ${formatDateTime(receipt.viewedAt)}`;
   }
-  return "等待家长查看";
+  return receipt.status === "pending" ? "等待家长查看" : "";
 }
 
 export default function NoticesPage() {
   const [classes, setClasses] = useState([]);
   const [notices, setNotices] = useState([]);
-  const [classId, setClassId] = useState("");
-  const [kind, setKind] = useState("notice");
+  const [classId, setClassId] = useState(useRouter().params?.classId || "");
+  const [audience, setAudience] = useState(null);
+  const [receiptFilter, setReceiptFilter] = useState("");
+  const publishingRef = useRef(false);
+  const requestId = useRef(0);
+  const receiptRequest = useRef(0);
+  const [requiresConfirmation, setRequiresConfirmation] = useState(false);
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
   const [dueDate, setDueDate] = useState("");
@@ -79,7 +86,15 @@ export default function NoticesPage() {
   const [receiptLoading, setReceiptLoading] = useState(false);
   const [receiptError, setReceiptError] = useState("");
 
+  useLoad((params) => {
+    if (params?.classId) setClassId(params.classId);
+  });
+
   async function load() {
+    receiptRequest.current++;
+    setReceiptLoading(false);
+    const seq = ++requestId.current;
+    setAudience(null);
     setLoading(true);
     setError("");
     setExpandedNoticeId("");
@@ -90,23 +105,28 @@ export default function NoticesPage() {
         teacherRequest("/teacher/classes"),
         teacherRequest("/teacher/notices"),
       ]);
+      if (seq !== requestId.current) return;
       setClasses(nextClasses);
       setNotices(nextNotices);
       setClassId((current) => {
         if (nextClasses.some((item) => item.id === current)) return current;
-        return nextClasses[0] ? nextClasses[0].id : "";
+        if (current) return "";
+        return nextClasses.length === 1 ? nextClasses[0].id : "";
       });
     } catch (loadError) {
+      if (seq !== requestId.current) return;
+      setClasses([]);
+      setNotices([]);
       const message = errorMessage(loadError);
       setError(message);
       Taro.showToast({ title: message, icon: "none" });
     } finally {
-      setLoading(false);
+      if (seq === requestId.current) setLoading(false);
     }
   }
 
   async function publish() {
-    if (publishing) return;
+    if (publishingRef.current || loading) return;
     const nextTitle = title.trim();
     const nextContent = content.trim();
 
@@ -125,23 +145,44 @@ export default function NoticesPage() {
 
     const data = {
       classId,
-      kind,
+      kind: "notice",
+      requiresConfirmation,
       title: nextTitle,
       content: nextContent,
     };
-    if (kind === "task" && dueDate) {
+    if (requiresConfirmation && dueDate) {
       data.dueAt = toDueAt(dueDate, dueTime);
+      if (Date.parse(data.dueAt) <= Date.now()) {
+        Taro.showToast({ title: "确认截止时间须晚于当前时间", icon: "none" });
+        return;
+      }
     }
 
+    publishingRef.current = true;
     setPublishing(true);
     setError("");
     try {
+      if (!audience || audience.classId !== classId || !audience.receiptCount) {
+        const seq = requestId.current;
+        const result = await teacherRequest(
+          "/teacher/classes/" +
+            encodeURIComponent(classId) +
+            "/notice-audience",
+        );
+        if (seq !== requestId.current) return;
+        if (result?.classId !== classId || !result.version)
+          throw Error("接收范围已变化，请重新核对");
+        setAudience(result);
+        return;
+      }
+      data.audienceVersion = audience.version;
       await teacherRequest("/teacher/notices", {
         method: "POST",
         data,
       });
       setTitle("");
       setContent("");
+      setRequiresConfirmation(false);
       setDueDate("");
       setDueTime("20:00");
       setExpandedNoticeId("");
@@ -149,16 +190,19 @@ export default function NoticesPage() {
       Taro.showToast({ title: "发布成功", icon: "success" });
       await load();
     } catch (publishError) {
+      setAudience(null);
       const message = errorMessage(publishError);
       setError(message);
       Taro.showToast({ title: message, icon: "none" });
     } finally {
+      publishingRef.current = false;
       setPublishing(false);
     }
   }
 
   async function loadReceipts(noticeId) {
-    if (receiptLoading) return;
+    const seq = ++receiptRequest.current;
+    setReceiptFilter("");
     setReceiptDetail(null);
     setReceiptError("");
     setReceiptLoading(true);
@@ -166,13 +210,30 @@ export default function NoticesPage() {
       const detail = await teacherRequest(
         `/teacher/notices/${noticeId}/receipts`,
       );
+      if (receiptRequest.current !== seq) return;
+      if (detail?.notice?.id !== noticeId)
+        throw Error("通知已变化，请重新加载回执");
       setReceiptDetail(detail);
+      setNotices((items) =>
+        items.map((item) =>
+          item.id === noticeId
+            ? {
+                ...item,
+                requiresConfirmation:
+                  detail.notice.requiresConfirmation ??
+                  item.requiresConfirmation,
+                receiptSummary: detail.summary ?? item.receiptSummary,
+              }
+            : item,
+        ),
+      );
     } catch (loadError) {
+      if (receiptRequest.current !== seq) return;
       const message = errorMessage(loadError);
       setReceiptError(message);
       Taro.showToast({ title: message, icon: "none" });
     } finally {
-      setReceiptLoading(false);
+      if (receiptRequest.current === seq) setReceiptLoading(false);
     }
   }
 
@@ -192,10 +253,10 @@ export default function NoticesPage() {
     load();
   });
 
-  const classNames = classes.map((item) => item.name);
+  const classNames = ["请选择班级", ...classes.map(classLabel)];
   const selectedClassIndex = Math.max(
     0,
-    classes.findIndex((item) => item.id === classId),
+    classes.findIndex((item) => item.id === classId) + 1,
   );
 
   return h(
@@ -204,44 +265,7 @@ export default function NoticesPage() {
     h(
       View,
       { className: "card notices-card" },
-      h(Text, { className: "title" }, "发布通知或任务"),
-      h(
-        Text,
-        { className: "muted" },
-        "发布后会按当前家长绑定生成回执，方便跟进查看与确认情况。",
-      ),
-      h(
-        View,
-        { className: "form-field" },
-        h(
-          Text,
-          { className: "field-label" },
-          "类型",
-          h(Text, { className: "required-mark" }, " *"),
-        ),
-        h(
-          View,
-          { className: "notice-kind-switch" },
-          h(
-            Button,
-            {
-              size: "mini",
-              className: `kind-button ${kind === "notice" ? "kind-button-active" : ""}`,
-              onClick: () => setKind("notice"),
-            },
-            "通知",
-          ),
-          h(
-            Button,
-            {
-              size: "mini",
-              className: `kind-button ${kind === "task" ? "kind-button-active" : ""}`,
-              onClick: () => setKind("task"),
-            },
-            "任务",
-          ),
-        ),
-      ),
+      h(Text, { className: "title" }, "家长通知"),
       h(
         View,
         { className: "form-field" },
@@ -256,17 +280,19 @@ export default function NoticesPage() {
               Picker,
               {
                 mode: "selector",
+                disabled: publishing,
                 range: classNames,
                 value: selectedClassIndex,
                 onChange: (event) => {
-                  const selected = classes[Number(event.detail.value)];
+                  const selected = classes[Number(event.detail.value) - 1];
+                  setAudience(null);
                   setClassId(selected ? selected.id : "");
                 },
               },
               h(
                 View,
                 { className: "picker-field" },
-                classes[selectedClassIndex].name,
+                classNames[selectedClassIndex],
               ),
             )
           : h(
@@ -288,10 +314,10 @@ export default function NoticesPage() {
         ),
         h(Input, {
           className: "form-input",
+          disabled: publishing,
           value: title,
           maxlength: 60,
-          placeholder:
-            kind === "task" ? "例如：亲子阅读确认" : "例如：秋游活动安排",
+          placeholder: "例如，明日阅读分享活动安排",
           onInput: (event) => setTitle(event.detail.value),
         }),
       ),
@@ -306,18 +332,51 @@ export default function NoticesPage() {
         ),
         h(Textarea, {
           className: "form-textarea",
+          disabled: publishing,
           value: content,
           maxlength: 1000,
           autoHeight: false,
-          placeholder: "请填写家长需要了解或完成的具体内容",
+          placeholder: "请填写家长需要了解的事项",
           onInput: (event) => setContent(event.detail.value),
         }),
       ),
-      kind === "task"
+      h(
+        View,
+        { className: "notice-confirm-row" },
+        h(
+          View,
+          null,
+          h(Text, { className: "notice-confirm-title" }, "需要家长确认"),
+          h(
+            Text,
+            { className: "muted" },
+            requiresConfirmation
+              ? "重要通知，家长查看后还需确认已知晓。"
+              : "普通通知，家长查看即可。",
+          ),
+        ),
+        h(Switch, {
+          className: "notice-confirm-switch",
+          checked: requiresConfirmation,
+          color: "#2f8064",
+          disabled: publishing,
+          onChange: (event) => {
+            if (publishingRef.current) return;
+            const enabled = Boolean(event.detail.value);
+            setRequiresConfirmation(enabled);
+            setAudience(null);
+            if (!enabled) {
+              setDueDate("");
+              setDueTime("20:00");
+            }
+          },
+        }),
+      ),
+      requiresConfirmation
         ? h(
             View,
             { className: "form-field" },
-            h(Text, { className: "field-label" }, "截止时间（可选）"),
+            h(Text, { className: "field-label" }, "确认截止时间（可选）"),
             h(
               View,
               { className: "deadline-row" },
@@ -325,6 +384,7 @@ export default function NoticesPage() {
                 Picker,
                 {
                   mode: "date",
+                  disabled: publishing,
                   value: dueDate || todayValue(),
                   start: todayValue(),
                   onChange: (event) => setDueDate(event.detail.value),
@@ -341,10 +401,19 @@ export default function NoticesPage() {
                 Picker,
                 {
                   mode: "time",
+                  disabled: publishing || !dueDate,
                   value: dueTime,
                   onChange: (event) => setDueTime(event.detail.value),
                 },
-                h(View, { className: "picker-field" }, dueTime),
+                h(
+                  View,
+                  {
+                    className: dueDate
+                      ? "picker-field"
+                      : "picker-field picker-field-placeholder",
+                  },
+                  dueDate ? dueTime : "选择时间",
+                ),
               ),
             ),
           )
@@ -353,7 +422,7 @@ export default function NoticesPage() {
       h(
         View,
         { className: "form-actions" },
-        kind === "task" && dueDate
+        requiresConfirmation && dueDate
           ? h(
               Button,
               {
@@ -361,18 +430,72 @@ export default function NoticesPage() {
                 disabled: publishing,
                 onClick: () => setDueDate(""),
               },
-              "清除截止时间",
+              "清除确认截止时间",
+            )
+          : null,
+        audience && audience.classId === classId
+          ? h(
+              View,
+              { className: "notice-coverage" },
+              h(
+                Text,
+                { className: "subtitle" },
+                audience.className + " · 发布范围",
+              ),
+              h(
+                Text,
+                { className: "notice-delivery-mode" },
+                requiresConfirmation
+                  ? "重要通知 · 需家长确认"
+                  : "普通通知 · 家长查看即可",
+              ),
+              h(
+                Text,
+                null,
+                `在读 ${audience.studentCount} 人 · 覆盖 ${audience.coveredCount} 人 · ${audience.receiptCount} 份回执`,
+              ),
+              audience.excluded.length
+                ? h(
+                    View,
+                    null,
+                    h(
+                      Text,
+                      { className: "warning-text" },
+                      `${audience.excluded.length} 名学生没有接收人`,
+                    ),
+                    ...audience.excluded.map((item) =>
+                      h(
+                        View,
+                        { key: item.studentId, className: "coverage-detail" },
+                        h(Text, null, item.name),
+                        h(Text, null, item.reason),
+                      ),
+                    ),
+                  )
+                : h(Text, null, "所有在读学生都有接收人"),
+              !audience.receiptCount
+                ? h(
+                    Text,
+                    null,
+                    "当前无法发布，请联系管理员核对家长绑定和权限。",
+                  )
+                : null,
             )
           : null,
         h(
           Button,
           {
-            type: "primary",
-            loading: publishing,
+            className: "notice-publish",
             disabled: loading || publishing || !classes.length,
             onClick: publish,
           },
-          publishing ? "发布中" : `发布${kind === "task" ? "任务" : "通知"}`,
+          publishing
+            ? "处理中…"
+            : !audience
+              ? "核对接收范围"
+              : !audience.receiptCount
+                ? "重新核对接收范围"
+                : "确认范围并发布通知",
         ),
       ),
     ),
@@ -385,15 +508,20 @@ export default function NoticesPage() {
         h(Text, { className: "title" }, "已发布"),
         h(
           Button,
-          { size: "mini", loading, disabled: loading, onClick: load },
+          {
+            className: "notice-refresh",
+            size: "mini",
+            disabled: loading || publishing,
+            onClick: load,
+          },
           loading ? "加载中" : "刷新",
         ),
       ),
       loading && notices.length === 0
-        ? h(Text, { className: "empty-state" }, "正在加载通知与任务…")
+        ? h(Text, { className: "empty-state" }, "正在加载家长通知…")
         : null,
       !loading && !error && notices.length === 0
-        ? h(Text, { className: "empty-state" }, "还没有发布通知或任务")
+        ? h(Text, { className: "empty-state" }, "还没有发布家长通知")
         : null,
       notices.map((notice) => {
         const summary = notice.receiptSummary || {};
@@ -403,14 +531,32 @@ export default function NoticesPage() {
           receiptDetail &&
           receiptDetail.notice &&
           receiptDetail.notice.id === notice.id;
-        const receipts =
-          hasMatchingDetail && receiptDetail.receipts
-            ? receiptDetail.receipts
-            : [];
-        const detailSummary =
-          hasMatchingDetail && receiptDetail.summary
-            ? receiptDetail.summary
-            : summary;
+        // 旧版通知和任务都需要确认。只有明确标记为 false 才按普通通知展示。
+        const needsConfirmation = notice.requiresConfirmation !== false;
+        const labels = needsConfirmation
+          ? { pending: "未查看", viewed: "已查看未确认", confirmed: "已确认" }
+          : { pending: "未查看", viewed: "已查看" };
+        const receipts = (
+          hasMatchingDetail ? receiptDetail.receipts || [] : []
+        ).map((receipt) => ({
+          ...receipt,
+          status: receiptStatus(receipt, needsConfirmation),
+        }));
+        const filtered = receiptFilter
+          ? receipts.filter((r) => r.status === receiptFilter)
+          : receipts;
+        const total = summary.totalCount || 0;
+        const viewed = summary.viewedCount || 0;
+        const metrics = [
+          ["接收", total],
+          ["已查看", viewed],
+          ...(needsConfirmation
+            ? [
+                ["已确认", summary.confirmedCount || 0],
+                ["待确认", summary.pendingCount || 0],
+              ]
+            : [["未查看", Math.max(0, total - viewed)]]),
+        ];
 
         return h(
           View,
@@ -430,47 +576,51 @@ export default function NoticesPage() {
             ),
             h(
               Text,
-              { className: `notice-kind-badge notice-kind-${notice.kind}` },
-              notice.kind === "task" ? "任务" : "通知",
+              {
+                className: `notice-kind-badge ${needsConfirmation ? "notice-kind-important" : "notice-kind-notice"}`,
+              },
+              notice.kind === "task"
+                ? "历史任务"
+                : needsConfirmation
+                  ? "重要通知"
+                  : "普通通知",
             ),
           ),
           h(Text, { className: "notice-content" }, notice.content),
-          notice.dueAt
+          notice.kind === "task"
             ? h(
                 Text,
                 { className: "notice-meta" },
-                `截止时间：${formatDateTime(notice.dueAt)}`,
+                "历史任务仍需确认。确认仅表示家长已知晓。",
+              )
+            : null,
+          needsConfirmation && notice.dueAt
+            ? h(
+                Text,
+                { className: "notice-meta" },
+                `${notice.kind === "task" ? "原截止时间" : "确认截止时间"} · ${formatDateTime(notice.dueAt)}`,
               )
             : null,
           h(
             View,
-            { className: "receipt-summary" },
-            h(
-              Text,
-              { className: "receipt-summary-text" },
-              `接收 ${detailSummary.totalCount || 0}`,
-            ),
-            h(
-              Text,
-              { className: "receipt-summary-text" },
-              `已查看 ${detailSummary.viewedCount || 0}`,
-            ),
-            h(
-              Text,
-              { className: "receipt-summary-text" },
-              `已确认 ${detailSummary.confirmedCount || 0}`,
-            ),
-            h(
-              Text,
-              { className: "receipt-summary-text" },
-              `待确认 ${detailSummary.pendingCount || 0}`,
+            {
+              className: needsConfirmation
+                ? "receipt-summary with-confirmation"
+                : "receipt-summary",
+            },
+            metrics.map(([label, count]) =>
+              h(
+                Text,
+                { key: label, className: "receipt-summary-text" },
+                `${label} ${count}`,
+              ),
             ),
           ),
           notice.unboundStudentCount > 0
             ? h(
                 Text,
                 { className: "warning-text" },
-                `${notice.unboundStudentCount} 名学生尚未绑定家长，未生成回执。`,
+                `${notice.unboundStudentCount} 名学生无有效接收人，未生成回执。`,
               )
             : null,
           h(
@@ -481,7 +631,6 @@ export default function NoticesPage() {
               {
                 className: "secondary-button",
                 size: "mini",
-                loading: isExpanded && receiptLoading,
                 disabled: receiptLoading,
                 onClick: () => toggleReceipts(notice.id),
               },
@@ -511,18 +660,48 @@ export default function NoticesPage() {
                       ),
                     )
                   : null,
-                !receiptLoading && !receiptError && receiptDetail
+                !receiptLoading && !receiptError && hasMatchingDetail
                   ? h(
                       View,
                       null,
+                      needsConfirmation
+                        ? h(
+                            Text,
+                            { className: "muted" },
+                            "待确认包括未查看和已查看未确认的家长。",
+                          )
+                        : null,
                       h(
-                        Text,
-                        { className: "muted" },
-                        `共 ${detailSummary.totalCount || 0} 份 · 已确认 ${detailSummary.confirmedCount || 0} 份`,
+                        View,
+                        {
+                          className: needsConfirmation
+                            ? "receipt-filters with-confirmation"
+                            : "receipt-filters",
+                        },
+                        [["", "全部"], ...Object.entries(labels)].map(
+                          ([value, label]) =>
+                            h(
+                              Text,
+                              {
+                                key: label,
+                                className:
+                                  value === receiptFilter
+                                    ? "receipt-filter selected"
+                                    : "receipt-filter",
+                                onClick: () => setReceiptFilter(value),
+                              },
+                              label +
+                                " " +
+                                (value
+                                  ? receipts.filter((r) => r.status === value)
+                                      .length
+                                  : receipts.length),
+                            ),
+                        ),
                       ),
-                      receipts.length === 0
+                      filtered.length === 0
                         ? h(Text, { className: "empty-state" }, "暂无家长回执")
-                        : receipts.map((receipt) =>
+                        : filtered.map((receipt) =>
                             h(
                               View,
                               { className: "receipt-row", key: receipt.id },
@@ -537,7 +716,7 @@ export default function NoticesPage() {
                                 h(
                                   Text,
                                   { className: "receipt-time" },
-                                  receiptTimeText(receipt),
+                                  receiptTimeText(receipt, needsConfirmation),
                                 ),
                               ),
                               h(
@@ -545,7 +724,7 @@ export default function NoticesPage() {
                                 {
                                   className: `receipt-status receipt-status-${receipt.status || "pending"}`,
                                 },
-                                statusText(receipt.status),
+                                labels[receipt.status],
                               ),
                             ),
                           ),

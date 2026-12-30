@@ -155,3 +155,76 @@
 .care-editor__photo-add { display: flex; align-items: center; justify-content: center; width: 110px; height: 110px; color: #2f8064; background: #f2f7f4; border: 1px dashed #8eb7a7; border-radius: 12px; font-size: 17px; line-height: 1.4; text-align: center; white-space: pre-line; }
 .care-editor__submit { margin-top: 24px; padding: 17px; color: #fff; background: #2f8064; border-radius: 14px; font-size: 22px; font-weight: 800; text-align: center; }
 .care-editor__submit--busy { opacity: 0.55; }
+
+.care-basic {
+  color: #19322a;
+  .care-hero__hint, .care-hero__date { font-size: 22px; color: #ecf7ef; }
+  .care-class-tab, .care-refresh { padding: 14px 20px; font-size: 23px; }
+  .care-summary { padding: 21px 25px; }
+  .care-summary__heading { flex-wrap: wrap; gap: 8px; }
+  .care-summary__class { font-size: 25px; }
+  .care-summary__attention, .care-summary__ok { font-size: 23px; }
+  .care-list-title { margin: 28px 0 14px; }
+  .care-search {
+    box-sizing: border-box;
+    width: 100%;
+    height: 78px;
+    margin-bottom: 16px;
+    padding: 12px 20px;
+    border: 1px solid #dddfd9;
+    border-radius: 15px;
+    background: #fff;
+    font-size: 27px;
+  }
+  .care-choices {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .care-choice-student {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 16px 6px;
+    background: #fff;
+    border: 1px solid #e7e5df;
+    border-radius: 17px;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+  .care-choice-student:active { background: #e4f2e9; }
+  .care-choice-student__name { font-size: 27px; font-weight: 650; }
+  .care-choice-student__status { margin-top: 4px; color: #246d52; font-size: 21px; }
+  .care-choice-student__hint { color: #875116; font-size: 20px; }
+  .care-choice-student--off {
+    color: #747876;
+    background: #edece8;
+    .care-choice-student__status { color: inherit; }
+  }
+  .care-log {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid #ebece7;
+    font-size: 25px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+  .care-log__who { display: block; color: #23694f; font-weight: 650; }
+  .care-log__meta { display: block; margin-bottom: 4px; font-size: 22px; color: #657369; }
+  .care-log__result { display: block; margin-top: 4px; color: #4f6258; }
+  .care-editor__hint { font-size: 22px; color: #576c62; }
+  .care-editor__notice { margin-top: 16px; font-size: 23px; }
+  .care-editor__label, .care-attention-row { font-size: 25px; }
+  .care-choice { padding: 13px 18px; font-size: 23px; }
+  .care-editor__textarea { height: 154px; }
+  .care-editor__textarea--short { height: 107px; }
+  .care-editor__textarea textarea {
+    box-sizing: border-box;
+    height: 100%;
+    background: transparent;
+    resize: none;
+  }
+  .care-editor__submit { font-size: 27px; padding: 22px 12px; }
+}

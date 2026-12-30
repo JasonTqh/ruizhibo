@@ -1,3 +1,4 @@
+import { canAccessTeacherBusiness, teacherDutyInclude } from "./teacher-duty";
 import {
   BadRequestException,
   ConflictException,
@@ -39,6 +40,55 @@ export class AuthService {
     private readonly audit: AuditService,
     private readonly adminLoginThrottle: AdminLoginThrottleService,
   ) {}
+
+  async teacherOnboarding(teacherId: string) {
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { id: teacherId },
+      include: teacherDutyInclude,
+    });
+    const assignments = await this.prisma.trainingAssignment.findMany({
+      where: { teacherId },
+      orderBy: [{ assignedAt: "desc" }, { roundNumber: "desc" }],
+      take: 30,
+      select: {
+        id: true,
+        scope: true,
+        type: true,
+        roundNumber: true,
+        activeSlot: true,
+        status: true,
+        assignedAt: true,
+        completedAt: true,
+        courses: {
+          orderBy: { sortOrder: "asc" },
+          select: {
+            id: true,
+            status: true,
+            completedAt: true,
+            snapshot: { select: { courseName: true } },
+          },
+        },
+      },
+    });
+    return {
+      data: {
+        employmentStatus: user.employmentStatus,
+        legacyTeacherAccess: user.legacyTeacherAccess,
+        onboarding: user.onboarding && {
+          stage: user.onboarding.stage,
+          qualifiedAssignmentId: user.onboarding.qualifiedAssignmentId,
+          qualifiedAt: user.onboarding.qualifiedAt,
+          onDutyAt: user.onboarding.onDutyAt,
+        },
+        canAccessBusiness: canAccessTeacherBusiness(user),
+        assignments: assignments.map(({ activeSlot, ...assignment }) => ({
+          ...assignment,
+          active: activeSlot === teacherId,
+        })),
+        safetyCredentials: user.safetyCredentials,
+      },
+    };
+  }
 
   async adminLogin(dto: AdminLoginDto, ipAddress: string) {
     this.adminLoginThrottle.assertAllowed(dto.phone, ipAddress);
@@ -114,7 +164,7 @@ export class AuthService {
       !user.passwordHash ||
       !passwordMatches ||
       user.status !== UserStatus.active ||
-      user.employmentStatus !== TeacherEmploymentStatus.employed
+      user.employmentStatus === TeacherEmploymentStatus.resigned
     ) {
       this.adminLoginThrottle.recordFailure(dto.phone, ipAddress, "teacher");
       throw new UnauthorizedException("手机号或密码错误");
@@ -319,6 +369,53 @@ export class AuthService {
         }),
       },
     };
+  }
+
+  async verifyTeacherRegistrationPhone(
+    bindingToken: string,
+    phoneCode: string,
+  ) {
+    const binding = this.jwtService.verifyWechatBinding(bindingToken);
+    if (binding.role !== UserRole.teacher)
+      throw new ForbiddenException("仅支持教师身份注册");
+    const phone = await this.fetchWechatPhone(phoneCode, UserRole.teacher);
+    return {
+      data: {
+        registrationToken: this.jwtService.signTeacherRegistration({
+          openid: binding.openid,
+          phone,
+        }),
+      },
+    };
+  }
+
+  async teacherInvitationQr(token: string) {
+    const accessToken = await this.wechatAccessToken(UserRole.teacher);
+    const codeVersion = process.env.WECHAT_TEACHER_CODE_ENV || "release";
+    const response = await fetch(
+      `https://api.weixin.qq.com/wxa/getwxacodeunlimit?access_token=${encodeURIComponent(accessToken)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scene: token,
+          page: "pages/login/index",
+          check_path: codeVersion === "release",
+          env_version: codeVersion,
+          width: 430,
+        }),
+      },
+    );
+    if (
+      !response.ok ||
+      !response.headers.get("content-type")?.includes("image/")
+    ) {
+      throw new BadRequestException(
+        "入职码生成失败，请检查教师小程序发布状态和微信配置",
+      );
+    }
+    const mimeType = response.headers.get("content-type")!.split(";")[0];
+    return `data:${mimeType};base64,${Buffer.from(await response.arrayBuffer()).toString("base64")}`;
   }
 
   private issueTokenData(profile: AuthUser) {

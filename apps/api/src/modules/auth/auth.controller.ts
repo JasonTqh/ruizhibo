@@ -1,3 +1,7 @@
+import { UserRole } from "@prisma/client";
+import { Roles } from "./roles.decorator";
+import { RolesGuard } from "./roles.guard";
+import { AllowPrehireTeacher } from "./teacher-duty";
 import { Body, Controller, Get, Post, Req, UseGuards } from "@nestjs/common";
 import type { Request } from "express";
 import { AuthGuard } from "./auth.guard";
@@ -39,6 +43,15 @@ export class AuthController {
     return this.authService.bindPhone(dto);
   }
 
+  @AllowPrehireTeacher()
+  @Get("teacher/onboarding/me")
+  @UseGuards(AuthGuard, RolesGuard)
+  @Roles(UserRole.teacher)
+  onboarding(@CurrentUser() user: AuthUser) {
+    return this.authService.teacherOnboarding(user.id);
+  }
+
+  @AllowPrehireTeacher()
   @Get("me")
   @UseGuards(AuthGuard)
   me(@CurrentUser() user: AuthUser) {

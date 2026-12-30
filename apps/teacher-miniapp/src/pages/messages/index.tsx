@@ -11,20 +11,21 @@ export default function MessagesPage() {
   const [conversations, setConversations] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const loadingRef = useRef(false);
+  const loadingRef = useRef(0);
 
   async function load(showLoading = true) {
-    if (loadingRef.current) return;
-    loadingRef.current = true;
+    const version = ++loadingRef.current;
+    setConversations([]);
     if (showLoading) setLoading(true);
     setError("");
     try {
-      setConversations(await teacherRequest("/teacher/conversations"));
+      const fresh = await teacherRequest("/teacher/conversations");
+      if (version === loadingRef.current) setConversations(fresh);
     } catch (loadError) {
-      setError(errorMessage(loadError, "会话加载失败，请确认 API 已启动。"));
+      if (version !== loadingRef.current) return;
+      setError(errorMessage(loadError, "会话加载失败，请刷新后重试。"));
     } finally {
-      loadingRef.current = false;
-      if (showLoading) setLoading(false);
+      if (version === loadingRef.current && showLoading) setLoading(false);
     }
   }
 
@@ -68,15 +69,25 @@ export default function MessagesPage() {
       ),
       h(
         View,
-        { className: `messages-counter${unreadTotal ? " messages-counter--active" : ""}` },
-        h(Text, { className: "messages-counter__value" }, unreadTotal > 99 ? "99+" : String(unreadTotal)),
+        {
+          className: `messages-counter${unreadTotal ? " messages-counter--active" : ""}`,
+        },
+        h(
+          Text,
+          { className: "messages-counter__value" },
+          unreadTotal > 99 ? "99+" : String(unreadTotal),
+        ),
         h(Text, { className: "messages-counter__label" }, "未读"),
       ),
     ),
     h(
       View,
       { className: "messages-toolbar" },
-      h(Text, { className: "messages-toolbar__hint" }, loading ? "正在同步…" : "已自动刷新"),
+      h(
+        Text,
+        { className: "messages-toolbar__hint" },
+        loading ? "正在同步…" : "已自动刷新",
+      ),
       h(
         Button,
         {
@@ -98,7 +109,11 @@ export default function MessagesPage() {
         )
       : null,
     loading && conversations.length === 0
-      ? h(View, { className: "messages-feedback" }, h(Text, null, "正在加载会话…"))
+      ? h(
+          View,
+          { className: "messages-feedback" },
+          h(Text, null, "正在加载会话…"),
+        )
       : null,
     !loading && !error && conversations.length === 0
       ? h(
@@ -106,7 +121,11 @@ export default function MessagesPage() {
           { className: "messages-empty" },
           h(Text, { className: "messages-empty__icon" }, "聊"),
           h(Text, { className: "messages-empty__title" }, "暂无家校会话"),
-          h(Text, { className: "messages-empty__text" }, "家长发起沟通后，会话会显示在这里。"),
+          h(
+            Text,
+            { className: "messages-empty__text" },
+            "家长发起沟通后，会话会显示在这里。",
+          ),
         )
       : null,
     h(
@@ -136,8 +155,18 @@ export default function MessagesPage() {
             h(
               View,
               { className: "conversation-topline" },
-              h(Text, { className: "conversation-name" }, `${studentName} · ${parentName}`),
-              h(Text, { className: "conversation-date" }, lastMessage ? formatConversationTime(lastMessage.createdAt) : ""),
+              h(
+                Text,
+                { className: "conversation-name" },
+                `${studentName} · ${parentName}`,
+              ),
+              h(
+                Text,
+                { className: "conversation-date" },
+                lastMessage
+                  ? formatConversationTime(lastMessage.createdAt)
+                  : "",
+              ),
             ),
             h(Text, { className: "conversation-class" }, className),
             h(
@@ -149,7 +178,11 @@ export default function MessagesPage() {
                 lastMessage ? lastMessage.content : "暂无消息，点击开始沟通",
               ),
               unreadCount
-                ? h(Text, { className: "conversation-unread" }, unreadCount > 99 ? "99+" : String(unreadCount))
+                ? h(
+                    Text,
+                    { className: "conversation-unread" },
+                    unreadCount > 99 ? "99+" : String(unreadCount),
+                  )
                 : h(Text, { className: "conversation-arrow" }, "›"),
             ),
           ),

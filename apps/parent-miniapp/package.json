@@ -6,6 +6,7 @@
     "dev:weapp": "taro build --type weapp --watch",
     "build": "taro build --type weapp",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test scripts/test-*.cjs",
     "lint": "echo \"parent miniapp lint pending\"",
     "format": "prettier --write \"src/**/*.{ts,tsx,scss}\""
   },

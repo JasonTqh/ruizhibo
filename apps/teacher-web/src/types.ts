@@ -10,7 +10,7 @@ export type AssignmentSummary = {
   type: string;
   roundNumber: number;
   status: string;
-  campus: { id: string; name: string };
+  campus: { id: string; name: string } | null;
   mentor: { id: string; name: string } | null;
   assignedAt: string;
   dueAt: string;

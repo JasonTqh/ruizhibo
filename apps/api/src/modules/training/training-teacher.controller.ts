@@ -8,6 +8,7 @@ import {
   UseGuards,
 } from "@nestjs/common";
 import { UserRole } from "@prisma/client";
+import { AllowPrehireTeacher } from "../auth/teacher-duty";
 import { AuthGuard } from "../auth/auth.guard";
 import { AuthUser } from "../auth/auth.types";
 import { CurrentUser } from "../auth/current-user.decorator";
@@ -24,6 +25,7 @@ import {
 import { TrainingPracticalService } from "./training-practical.service";
 import { TrainingTeacherService } from "./training-teacher.service";
 
+@AllowPrehireTeacher()
 @Controller("teacher/training")
 @UseGuards(AuthGuard, RolesGuard)
 @Roles(UserRole.teacher)
@@ -115,11 +117,13 @@ export class TrainingTeacherController {
     return this.training.readNotification(user.id, notificationId);
   }
 
+  @AllowPrehireTeacher(false)
   @Get("practical/pending")
   practicalPending(@CurrentUser() user: AuthUser) {
     return this.practical.pending(user.id);
   }
 
+  @AllowPrehireTeacher(false)
   @Post("practical/:assignmentCourseId")
   practicalSubmit(
     @CurrentUser() user: AuthUser,

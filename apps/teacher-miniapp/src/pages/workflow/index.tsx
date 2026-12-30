@@ -1,7 +1,11 @@
 // @ts-nocheck
-import React, { useState } from "react";
+import { batchRows, classLabel } from "../../operation-summary";
+import { workflowClock, workflowSchedule } from "../../workflow-schedule";
+import { BatchRoster } from "../batch-roster";
+import { identityHints } from "../care/policy";
+import React, { useState, useRef } from "react";
 import { Button, Image, Text, Textarea, View } from "@tarojs/components";
-import Taro, { useDidShow } from "@tarojs/taro";
+import Taro, { useDidHide, useDidShow, useUnload } from "@tarojs/taro";
 import { teacherRequest } from "../../api";
 import { resolveApiAssetUrl } from "../../config";
 import "./index.scss";
@@ -10,35 +14,81 @@ const h = React.createElement;
 const MAX_PHOTO_COUNT = 3;
 const MAX_UPLOAD_SIZE = 10 * 1024 * 1024;
 
+function canConfirmArrival(step, student) {
+  return (
+    step.stepKey === "arrive" &&
+    student.effectiveStatus === "exception" &&
+    student.pickupStatus === "picked_up" &&
+    !student.isAbsent
+  );
+}
+
+function awaitingArrival(step) {
+  return (step.students || []).filter(
+    (student) => student.followUp && canConfirmArrival(step, student),
+  ).length;
+}
+
 export default function WorkflowPage() {
   const [sessions, setSessions] = useState([]);
+  const [batchStep, setBatchStep] = useState(null);
+  const saving = useRef(false);
+  const loadSequence = useRef(0);
   const [selectedClassId, setSelectedClassId] = useState("");
   const [loading, setLoading] = useState(true);
   const [checkingKey, setCheckingKey] = useState("");
   const [selectedPhotos, setSelectedPhotos] = useState({});
-  const [studentFilters, setStudentFilters] = useState({});
+  const [studentPanel, setStudentPanel] = useState(null);
   const [expandedStudentKey, setExpandedStudentKey] = useState("");
   const [studentRemarks, setStudentRemarks] = useState({});
   const [error, setError] = useState("");
 
-  async function load(showLoading = true) {
+  const [dayOpen, setDayOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(Date.now());
+  const timer = useRef(null);
+  const businessDate = useRef(workflowClock(nowMs).dateKey);
+  const classRef = useRef(selectedClassId);
+  classRef.current = selectedClassId;
+
+  function ensureToday(session) {
+    const today = workflowClock(Date.now()).dateKey;
+    if (
+      businessDate.current !== today ||
+      (session.date && session.date.slice(0, 10) !== today)
+    ) {
+      throw new Error("流程日期已变化，请刷新今日流程后重新核对。");
+    }
+  }
+
+  async function load(showLoading = true, targetId = "") {
+    const sequence = ++loadSequence.current;
     if (showLoading) setLoading(true);
     setError("");
     try {
       const nextSessions = await teacherRequest("/teacher/workflow/today");
+      if (sequence !== loadSequence.current) return;
+      nextSessions.forEach(ensureToday);
       setSessions(nextSessions);
-      setSelectedClassId((current) =>
-        nextSessions.some((session) => session.class.id === current)
-          ? current
-          : nextSessions[0]?.class.id || "",
-      );
+      setBatchStep(null);
+      const desired = targetId || selectedClassId;
+      if (
+        desired &&
+        !nextSessions.some((session) => session.class.id === desired)
+      ) {
+        setError("原班级已不可用，请重新选择班级");
+      }
+      setSelectedClassId(desired || nextSessions[0]?.class.id || "");
       setSelectedPhotos((current) =>
         removeCheckedSelections(current, nextSessions),
       );
+      return nextSessions;
     } catch (loadError) {
+      if (sequence !== loadSequence.current) return;
+      setSessions([]);
+      setBatchStep(null);
       setError(errorMessage(loadError, "流程加载失败，请重试。"));
     } finally {
-      if (showLoading) setLoading(false);
+      if (sequence === loadSequence.current) setLoading(false);
     }
   }
 
@@ -97,8 +147,14 @@ export default function WorkflowPage() {
     });
   }
 
-  async function batchComplete(session, step) {
-    if (checkingKey || step.checked) return;
+  async function batchComplete(session, step, studentIds) {
+    if (
+      saving.current ||
+      step.checked ||
+      !studentIds.length ||
+      session.class.id !== selectedClassId
+    )
+      return;
     const key = classPhotoKey(session.id, step.id);
     const localPhotos = selectedPhotos[key] || [];
     if (step.requirePhoto && localPhotos.length === 0) {
@@ -106,9 +162,11 @@ export default function WorkflowPage() {
       return;
     }
 
+    saving.current = true;
     setCheckingKey(key);
     setError("");
     try {
+      ensureToday(session);
       const photoUrls = [];
       for (const path of localPhotos) {
         try {
@@ -120,181 +178,280 @@ export default function WorkflowPage() {
           );
         }
       }
+      ensureToday(session);
       await teacherRequest(
         `/teacher/workflow/${session.id}/steps/${step.id}/batch-complete`,
-        { method: "POST", data: { photoUrls } },
+        { method: "POST", data: { photoUrls, studentIds } },
       );
       setSelectedPhotos((current) => ({ ...current, [key]: [] }));
       await load(false);
-      Taro.showToast({ title: "批量完成成功", icon: "success" });
+      Taro.showToast({
+        title: `已完成 ${studentIds.length} 人`,
+        icon: "success",
+      });
     } catch (checkError) {
+      if ([403, 404, 409].includes(checkError?.statusCode)) await load(false);
       setError(
         errorMessage(checkError, "打卡失败，照片和输入已保留，请重试。"),
       );
     } finally {
+      setBatchStep(null);
+      saving.current = false;
       setCheckingKey("");
     }
   }
 
   async function resolveStudent(session, step, student, status) {
-    if (checkingKey || student.effectiveStatus !== "pending") return;
+    const arrival = status === "confirm-arrival";
+    const followUp = status === "follow-up" || arrival;
+    if (
+      saving.current ||
+      session.class.id !== classRef.current ||
+      (arrival
+        ? !canConfirmArrival(step, student)
+        : followUp
+          ? student.effectiveStatus !== "exception" || student.followUp
+          : student.effectiveStatus !== "pending")
+    )
+      return;
     const key = studentStepKey(session.id, step.id, student.id);
     const remark = String(studentRemarks[key] || "").trim();
-    if (["skip", "exception"].includes(status) && !remark) {
-      Taro.showToast({ title: "请填写处理原因", icon: "none" });
+    if (
+      (["skip", "exception"].includes(status) ||
+        (followUp && !student.followUp)) &&
+      !remark
+    ) {
+      Taro.showToast({
+        title: followUp ? "请填写跟进结果" : "请填写处理原因",
+        icon: "none",
+      });
       return;
     }
+    saving.current = true;
     setCheckingKey(key);
     setError("");
+    const version = loadSequence.current;
+    let sent = false;
     try {
+      ensureToday(session);
+      if (arrival) {
+        const hint = identityHints(step.students).get(student.id);
+        const name = [student.name, hint].filter(Boolean).join(" · ");
+        const answer = await Taro.showModal({
+          title: "已当面核实学生到店？",
+          content: `${classLabel(session.class)}\n${name} · 教师接送\n确认后将${student.followUp ? "" : "保存跟进，并"}登记到店和考勤。`,
+          cancelText: "返回",
+          confirmText: "确认到店",
+          confirmColor: "#20694f",
+        });
+        if (
+          !answer.confirm ||
+          version !== loadSequence.current ||
+          session.class.id !== classRef.current
+        )
+          return;
+      }
       const photoUrls = [];
-      for (const path of selectedPhotos[key] || []) {
+      for (const path of followUp ? [] : selectedPhotos[key] || []) {
         const asset = await uploadWorkflowImage(path);
         photoUrls.push(asset.url);
       }
+      ensureToday(session);
+      sent = true;
       await teacherRequest(
         `/teacher/workflow/${session.id}/steps/${step.id}/students/${student.id}/${status}`,
-        { method: "POST", data: { remark: remark || undefined, photoUrls } },
+        {
+          method: "POST",
+          data:
+            arrival && student.followUp
+              ? {}
+              : followUp
+                ? { result: remark }
+                : { remark: remark || undefined, photoUrls },
+        },
       );
+      if (version !== loadSequence.current) return;
       setSelectedPhotos((current) => ({ ...current, [key]: [] }));
       setStudentRemarks((current) => ({ ...current, [key]: "" }));
-      setExpandedStudentKey("");
-      await load(false);
-      Taro.showToast({ title: "处理成功", icon: "success" });
+      if (!followUp) setExpandedStudentKey("");
+      else
+        setStudentPanel({
+          ...studentPanel,
+          stepId: step.id,
+          filter: "exception",
+        });
+      const latest = await load(false);
+      if (latest)
+        Taro.showToast({
+          title: arrival ? "已确认到店" : followUp ? "跟进已保存" : "处理成功",
+          icon: "success",
+        });
     } catch (actionError) {
+      if (version !== loadSequence.current) return;
+      if (followUp && sent) {
+        // A lost reply can hide a committed transaction. Re-read without replaying it.
+        setStudentPanel({
+          ...studentPanel,
+          stepId: step.id,
+          filter: "exception",
+        });
+        const latest = await load(false);
+        if (!latest) return;
+        const updated = latest
+          .find((s) => s.id === session.id)
+          ?.steps.find((item) => item.id === step.id)
+          ?.students.find((item) => item.id === student.id);
+        if (!updated) return;
+        const arrived = ["in_care", "left"].includes(updated.pickupStatus);
+        if (updated.followUp && (!arrival || arrived)) {
+          setStudentRemarks((current) => ({ ...current, [key]: "" }));
+          Taro.showToast({
+            title: arrival ? "已查到到店和跟进记录" : "已查到跟进记录",
+            icon: "none",
+          });
+        } else {
+          setError(
+            arrival && arrived
+              ? "已查到到店记录，跟进尚未保存。请核对后单独保存跟进。"
+              : errorMessage(
+                  actionError,
+                  "未查到本次记录，已刷新名单，请核对后再操作。",
+                ),
+          );
+        }
+        return;
+      }
+      if ([403, 404, 409].includes(actionError?.statusCode)) await load(false);
       setError(errorMessage(actionError, "学生流程处理失败，请重试。"));
     } finally {
+      saving.current = false;
       setCheckingKey("");
     }
   }
 
-  useDidShow(() => {
-    load();
-  });
+  function closePanels() {
+    setDayOpen(false);
+    setStudentPanel(null);
+    setExpandedStudentKey("");
+    setBatchStep(null);
+  }
 
-  const summary = workflowSummary(sessions);
-  const selectedSession =
-    sessions.find((session) => session.class.id === selectedClassId) ||
-    sessions[0];
-  const visibleSessions = selectedSession ? [selectedSession] : [];
-  const current = findGlobalCurrentStep(visibleSessions);
-  const currentClassSummary = workflowSummary(visibleSessions);
+  function stopClock() {
+    clearTimeout(timer.current);
+  }
+
+  // Only the label changes at a slot boundary. Keep an open roster tied
+  // to the teacher's original step until they cancel or confirm it.
+  function updateClock() {
+    stopClock();
+    const now = Date.now();
+    const today = workflowClock(now).dateKey;
+    const changed = businessDate.current !== today;
+    setNowMs(now);
+    if (changed) {
+      businessDate.current = today;
+      closePanels();
+      setSelectedPhotos({});
+      setStudentRemarks({});
+      setSessions([]);
+    }
+    timer.current = setTimeout(
+      () => {
+        if (updateClock()) void load(true, classRef.current);
+      },
+      60000 - (now % 60000),
+    );
+    return changed;
+  }
+
+  useDidShow(() => {
+    updateClock();
+    const target = Taro.getStorageSync("teacherWorkflowTarget");
+    if (target) Taro.removeStorageSync("teacherWorkflowTarget");
+    if (target?.classId) {
+      setSelectedClassId(target.classId);
+      closePanels();
+    }
+    void load(true, target?.classId);
+  });
+  useDidHide(stopClock);
+  useUnload(stopClock);
+
+  const selectedSession = sessions.find(
+    (session) => session.class.id === selectedClassId,
+  );
+  const schedule = workflowSchedule(selectedSession?.steps || [], nowMs);
+  const checked = schedule.ordered.filter((step) => step.checked).length;
+  const needsClass = sessions.length > 0 && !selectedSession;
+
+  function openCare() {
+    if (loading || saving.current || needsClass) return;
+    const query = selectedClassId
+      ? `?classId=${encodeURIComponent(selectedClassId)}`
+      : "";
+    Taro.navigateTo({ url: "/pages/care/index" + query });
+  }
 
   return h(
     View,
     { className: "workflow-page" },
     h(
       View,
-      { className: "workflow-sticky-summary" },
+      { className: "workflow-hero" },
       h(
         View,
-        { className: "workflow-sticky-summary__metric" },
-        h(Text, { className: "workflow-sticky-summary__label" }, "全局进度"),
-        h(
-          Text,
-          { className: "workflow-sticky-summary__value" },
-          `${summary.percent}%`,
-        ),
+        { className: "workflow-hero__heading" },
+        h(Text, { className: "workflow-title" }, "一日流程"),
+        h(Text, { className: "workflow-clock" }, schedule.clock),
       ),
       h(
         View,
-        { className: "workflow-sticky-summary__metric" },
+        { className: "workflow-hero__meta" },
         h(
           Text,
-          { className: "workflow-sticky-summary__label" },
-          selectedSession?.class.name || "班级进度",
+          null,
+          selectedSession ? classLabel(selectedSession.class) : "今日安排",
         ),
         h(
           Text,
-          { className: "workflow-sticky-summary__value" },
-          currentClassSummary.total
-            ? `${currentClassSummary.checked}/${currentClassSummary.total}`
-            : "--",
-        ),
-      ),
-      h(
-        View,
-        { className: "workflow-sticky-summary__current" },
-        h(Text, { className: "workflow-sticky-summary__label" }, "当前环节"),
-        h(
-          Text,
-          { className: "workflow-sticky-summary__current-name" },
-          current?.step.name ||
-            (currentClassSummary.total &&
-            currentClassSummary.checked === currentClassSummary.total
-              ? "全部完成"
-              : "暂无待办"),
+          { className: "workflow-date" },
+          formatToday(schedule.dateKey) + " · 北京时间",
         ),
       ),
     ),
     h(
       View,
-      { className: "workflow-hero" },
+      { className: "workflow-actions" },
       h(
-        View,
-        { className: "workflow-hero__heading" },
-        h(
-          View,
-          null,
-          h(Text, { className: "workflow-eyebrow" }, formatToday()),
-          h(Text, { className: "workflow-title" }, "一日流程"),
-        ),
-        h(
-          Button,
-          {
-            className: "workflow-refresh",
-            size: "mini",
-            loading,
-            disabled: loading || Boolean(checkingKey),
-            onClick: () => load(),
-          },
-          "刷新",
-        ),
+        Text,
+        { className: "workflow-progress" },
+        !loading && schedule.ordered.length
+          ? `本班已完成 ${checked}/${schedule.ordered.length} 项`
+          : "",
       ),
       h(
-        View,
-        { className: "workflow-overview" },
-        h(
-          View,
-          { className: "workflow-overview__number" },
-          h(Text, { className: "workflow-percent" }, `${summary.percent}%`),
-          h(Text, { className: "workflow-percent-label" }, "全局完成率"),
-        ),
-        h(
-          View,
-          { className: "workflow-overview__detail" },
-          h(
-            Text,
-            { className: "workflow-progress-copy" },
-            summary.total
-              ? `已完成 ${summary.checked} / ${summary.total} 个环节`
-              : "等待今日流程安排",
-          ),
-          h(
-            View,
-            {
-              className:
-                "workflow-progress-track workflow-progress-track--hero",
-            },
-            h(View, {
-              className: "workflow-progress-fill workflow-progress-fill--hero",
-              style: { width: `${summary.percent}%` },
-            }),
-          ),
-          h(
-            Text,
-            { className: "workflow-current" },
-            current
-              ? `当前关注：${current.className} · ${current.step.name}`
-              : currentClassSummary.total &&
-                  currentClassSummary.checked === currentClassSummary.total
-                ? `${selectedSession?.class.name || "当前班级"}流程已全部完成`
-                : `${selectedSession?.class.name || "当前班级"}暂无待处理环节`,
-          ),
-        ),
+        Button,
+        {
+          className: "workflow-care-entry",
+          size: "mini",
+          disabled: loading || Boolean(checkingKey) || needsClass,
+          onClick: openCare,
+        },
+        "记录特殊情况",
+      ),
+      h(
+        Button,
+        {
+          className: "workflow-refresh",
+          size: "mini",
+          loading,
+          disabled: loading || Boolean(checkingKey),
+          onClick: () => load(),
+        },
+        "刷新",
       ),
     ),
-    sessions.length > 1
+    sessions.length > 0 && (sessions.length > 1 || !selectedSession)
       ? h(
           View,
           { className: "workflow-class-tabs" },
@@ -304,9 +461,14 @@ export default function WorkflowPage() {
               {
                 className: `workflow-class-tab${session.id === selectedSession?.id ? " workflow-class-tab--active" : ""}`,
                 key: session.id,
-                onClick: () => setSelectedClassId(session.class.id),
+                onClick: () => {
+                  if (saving.current || loading) return;
+                  setSelectedClassId(session.class.id);
+                  closePanels();
+                  setError("");
+                },
               },
-              h(Text, null, session.class.name),
+              h(Text, null, classLabel(session.class)),
             ),
           ),
         )
@@ -327,6 +489,16 @@ export default function WorkflowPage() {
           ),
         )
       : null,
+    batchStep && selectedSession
+      ? h(BatchRoster, {
+          title: classLabel(selectedSession.class) + " · " + batchStep.name,
+          rows: workflowRows(batchStep),
+          limit: 100,
+          busy: Boolean(checkingKey),
+          onClose: () => setBatchStep(null),
+          onConfirm: (ids) => batchComplete(selectedSession, batchStep, ids),
+        })
+      : null,
     loading
       ? h(Text, { className: "workflow-empty" }, "正在加载今日流程…")
       : sessions.length === 0
@@ -341,38 +513,47 @@ export default function WorkflowPage() {
               "请确认班级归属和启用中的流程模板。",
             ),
           )
-        : visibleSessions.map((session) =>
-            h(SessionCard, {
-              key: session.id,
-              session,
-              checkingKey,
-              selectedPhotos,
-              onChoosePhotos: choosePhotos,
-              onRemovePhoto: removePhoto,
-              onPreviewPhotos: previewPhotos,
-              onBatchComplete: batchComplete,
-              onResolveStudent: resolveStudent,
-              studentFilters,
-              onFilterChange: (stepId, filter) =>
-                setStudentFilters((current) => ({
-                  ...current,
-                  [stepId]: filter,
-                })),
-              expandedStudentKey,
-              onToggleStudent: (key) =>
-                setExpandedStudentKey((current) =>
-                  current === key ? "" : key,
-                ),
-              studentRemarks,
-              onRemarkChange: (key, value) =>
-                setStudentRemarks((current) => ({ ...current, [key]: value })),
-            }),
-          ),
+        : selectedSession &&
+          h(SessionCard, {
+            key: selectedSession.id,
+            session: selectedSession,
+            schedule,
+            dayOpen,
+            onToggleDay: () => {
+              if (dayOpen) {
+                setStudentPanel(null);
+                setExpandedStudentKey("");
+              }
+              setDayOpen(!dayOpen);
+            },
+            checkingKey,
+            selectedPhotos,
+            onChoosePhotos: choosePhotos,
+            onRemovePhoto: removePhoto,
+            onPreviewPhotos: previewPhotos,
+            onBatchComplete: (_, step) => setBatchStep(step),
+            onResolveStudent: resolveStudent,
+            studentPanel,
+            onFilterChange: (stepId, filter, alert = false) => {
+              if (saving.current) return;
+              setStudentPanel(filter ? { stepId, filter, alert } : null);
+              setExpandedStudentKey("");
+            },
+            expandedStudentKey,
+            onToggleStudent: (key) =>
+              setExpandedStudentKey((current) => (current === key ? "" : key)),
+            studentRemarks,
+            onRemarkChange: (key, value) =>
+              setStudentRemarks((current) => ({ ...current, [key]: value })),
+          }),
   );
 }
 
 function SessionCard({
   session,
+  schedule,
+  dayOpen,
+  onToggleDay,
   checkingKey,
   selectedPhotos,
   onChoosePhotos,
@@ -380,179 +561,305 @@ function SessionCard({
   onPreviewPhotos,
   onBatchComplete,
   onResolveStudent,
-  studentFilters,
+  studentPanel,
   onFilterChange,
   expandedStudentKey,
   onToggleStudent,
   studentRemarks,
   onRemarkChange,
 }) {
-  const summary = workflowSummary([session]);
-  const currentStep = findSessionCurrentStep(session);
-  const groups = groupSteps(session.steps || []);
+  const { ordered, current, next, phase, overdue } = schedule;
+  if (!ordered.length)
+    return h(Text, { className: "workflow-empty" }, "该班级暂无流程步骤");
 
+  function details(step) {
+    return h(StudentStepPanel, {
+      session,
+      step,
+      checkingKey,
+      selectedPhotos,
+      filter: studentPanel.filter,
+      onFilterChange: (filter) =>
+        onFilterChange(step.id, filter, studentPanel.alert),
+      expandedStudentKey,
+      onToggleStudent,
+      studentRemarks,
+      onRemarkChange,
+      onChoosePhotos,
+      onRemovePhoto,
+      onPreviewPhotos,
+      onResolveStudent,
+    });
+  }
+
+  function renderStep(step) {
+    const key = classPhotoKey(session.id, step.id);
+    const localPhotos = selectedPhotos[key] || [];
+    const active = current === step;
+    const expanded = studentPanel?.stepId === step.id && !studentPanel.alert;
+    const students = step.students || [];
+    const pending = students.some((s) => s.effectiveStatus === "pending");
+    const rows = workflowRows(step);
+    const status = schedule.statusOf(step);
+    const stateLabel = step.checked
+      ? "已完成" +
+        (step.checkedAt ? " " + formatCheckedTime(step.checkedAt) : "")
+      : status === "past"
+        ? "待补打卡"
+        : status === "future"
+          ? "未开始"
+          : status === "unscheduled"
+            ? "未排时段"
+            : "待处理";
+
+    return h(
+      View,
+      {
+        className: active
+          ? "workflow-step workflow-step--current"
+          : "workflow-step",
+        key: step.id,
+      },
+      active
+        ? h(
+            View,
+            { className: "workflow-line" },
+            h(Text, { className: "workflow-pill" }, "当前环节"),
+            h(Text, { className: "workflow-time" }, step.timeRange),
+          )
+        : null,
+      h(
+        View,
+        { className: "workflow-line" },
+        h(
+          View,
+          { className: "workflow-step__label" },
+          h(Text, { className: "workflow-step-name" }, step.name),
+          !active && step.timeRange
+            ? h(Text, { className: "workflow-time" }, step.timeRange)
+            : null,
+        ),
+        step.checked || !active
+          ? h(
+              Text,
+              {
+                className:
+                  "workflow-status" +
+                  (step.checked ? " workflow-status--done" : ""),
+              },
+              stateLabel,
+            )
+          : null,
+      ),
+      !step.checked && (active || expanded)
+        ? h(Text, { className: "workflow-step__count" }, rosterSummary(rows))
+        : null,
+      step.requirePhoto && !step.checked
+        ? h(PhotoEvidenceEditor, {
+            paths: localPhotos,
+            disabled: Boolean(checkingKey),
+            onChoose: () => onChoosePhotos(key),
+            onRemove: (path) => onRemovePhoto(key, path),
+            onPreview: (path) => onPreviewPhotos(localPhotos, path),
+          })
+        : null,
+      step.checked && step.photoUrls?.length
+        ? h(PhotoEvidencePreview, {
+            paths: step.photoUrls,
+            onPreview: (path) => onPreviewPhotos(step.photoUrls, path),
+          })
+        : null,
+      students.length
+        ? h(
+            View,
+            { className: "workflow-step__actions" },
+            !step.checked
+              ? h(
+                  Button,
+                  {
+                    size: "mini",
+                    className: "workflow-check-button",
+                    disabled:
+                      Boolean(checkingKey) ||
+                      (step.requirePhoto && localPhotos.length === 0),
+                    onClick: () => onBatchComplete(session, step),
+                  },
+                  checkingKey === key ? "提交中" : "核对名单",
+                )
+              : null,
+            h(
+              Button,
+              {
+                size: "mini",
+                className: "workflow-details-toggle",
+                disabled: Boolean(checkingKey),
+                onClick: () =>
+                  onFilterChange(
+                    step.id,
+                    expanded ? null : pending ? "pending" : "all",
+                  ),
+              },
+              expanded ? "收起明细" : "查看明细",
+            ),
+          )
+        : !active
+          ? h(Text, { className: "workflow-step__count" }, "暂无学生")
+          : null,
+      expanded && students.length ? details(step) : null,
+    );
+  }
+
+  const alerts = ordered.filter(
+    (step) =>
+      step.studentSummary?.pendingFollowUps ||
+      awaitingArrival(step) ||
+      (studentPanel?.alert && studentPanel.stepId === step.id),
+  );
+  const previous =
+    !studentPanel?.alert &&
+    ordered.find(
+      (step) => step.id === studentPanel?.stepId && step !== current,
+    );
+  const phaseLabel = {
+    before: "尚未开始",
+    gap: "环节间歇",
+    after: "今日时段已结束",
+    unscheduled: "暂无有效时段",
+  }[phase];
+  const outstanding = ordered.filter((step) => !step.checked).length;
   return h(
     View,
     { className: "workflow-class-card" },
-    h(
-      View,
-      { className: "workflow-class-sticky" },
-      h(
+    ...alerts.map((step) => {
+      const open = studentPanel?.alert && studentPanel.stepId === step.id;
+      const count = step.studentSummary?.pendingFollowUps || 0;
+      const waiting = awaitingArrival(step);
+      const label = [
+        count && `${count} 条异常待跟进`,
+        waiting && `${waiting} 人待到店`,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return h(
         View,
-        { className: "workflow-class-heading" },
+        {
+          className: label
+            ? "workflow-warning"
+            : "workflow-warning workflow-warning--done",
+          key: "alert-" + step.id,
+        },
         h(
+          Button,
+          {
+            className: label ? "workflow-alert" : "workflow-result",
+            disabled: Boolean(checkingKey),
+            onClick: () =>
+              onFilterChange(step.id, open ? null : "follow", true),
+          },
+          h(Text, null, step.name + " · " + (label || "异常已跟进")),
+          h(Text, { className: "workflow-link" }, open ? "收起 ↑" : "查看 ›"),
+        ),
+        open ? details(step) : null,
+      );
+    }),
+    current
+      ? renderStep(current)
+      : h(
           View,
-          { className: "workflow-class-heading__main" },
-          h(Text, { className: "workflow-class-name" }, session.class.name),
+          { className: "workflow-idle" },
+          h(Text, { className: "workflow-pill" }, phaseLabel),
           h(
             Text,
-            { className: "workflow-class-status" },
-            summary.checked === summary.total && summary.total
-              ? "今日流程已完成"
-              : currentStep
-                ? `当前环节：${currentStep.name}`
-                : "等待开始",
+            { className: "workflow-step-name" },
+            next
+              ? `${schedule.startOf(next)} 开始${next.name}`
+              : outstanding
+                ? `还有 ${outstanding} 个环节待处理`
+                : "今日环节已完成",
+          ),
+          h(
+            Text,
+            { className: "workflow-step__count" },
+            phase === "unscheduled"
+              ? "请展开全天安排，按实际情况处理。"
+              : phase === "after"
+                ? "可在全天安排中核实打卡记录。"
+                : "可展开全天安排，提前查看流程。",
           ),
         ),
-        h(
-          Text,
-          { className: "workflow-class-count" },
-          `${summary.checked}/${summary.total}`,
-        ),
-      ),
-      h(
-        View,
-        { className: "workflow-progress-track" },
-        h(View, {
-          className: "workflow-progress-fill",
-          style: { width: `${summary.percent}%` },
-        }),
-      ),
-    ),
-    groups.length === 0
-      ? h(Text, { className: "workflow-empty" }, "该班级暂无流程步骤")
-      : groups.map((group) =>
+    current && next
+      ? h(
+          View,
+          { className: "workflow-next" },
           h(
             View,
-            { className: "workflow-group", key: group.key },
-            h(
-              View,
-              { className: "workflow-group-heading" },
-              h(Text, { className: "workflow-group-title" }, group.label),
-              h(
-                Text,
-                { className: "workflow-group-count" },
-                `${group.steps.length} 个环节`,
-              ),
-            ),
-            group.steps.map((step) => {
-              const key = classPhotoKey(session.id, step.id);
-              const localPhotos = selectedPhotos[key] || [];
-              const checking = checkingKey === key;
-              const current = currentStep?.id === step.id && !step.checked;
-              return h(
-                View,
-                {
-                  className: `workflow-step ${step.checked ? "workflow-step--checked" : ""} ${current ? "workflow-step--current" : ""}`,
-                  key: step.id,
-                },
-                h(
-                  View,
-                  { className: "workflow-step__top" },
-                  h(
-                    View,
-                    {
-                      className: `workflow-step-dot ${step.checked ? "workflow-step-dot--checked" : ""}`,
-                    },
-                    step.checked ? "✓" : "",
-                  ),
-                  h(
-                    View,
-                    { className: "workflow-step__main" },
-                    h(
-                      View,
-                      { className: "workflow-step__name-row" },
-                      h(Text, { className: "workflow-step-name" }, step.name),
-                      current
-                        ? h(
-                            Text,
-                            { className: "workflow-tag workflow-tag--current" },
-                            "当前",
-                          )
-                        : null,
-                      step.requirePhoto
-                        ? h(
-                            Text,
-                            { className: "workflow-tag workflow-tag--photo" },
-                            "需照片",
-                          )
-                        : null,
-                    ),
-                    h(
-                      Text,
-                      { className: "workflow-step-time" },
-                      step.timeRange,
-                    ),
-                    step.checked
-                      ? h(
-                          Text,
-                          { className: "workflow-checked-time" },
-                          `完成于 ${formatCheckedTime(step.checkedAt)}`,
-                        )
-                      : null,
-                  ),
-                  h(
-                    Button,
-                    {
-                      size: "mini",
-                      className: `workflow-check-button ${step.checked ? "workflow-check-button--checked" : ""}`,
-                      loading: checking,
-                      disabled:
-                        step.checked ||
-                        Boolean(checkingKey) ||
-                        (step.requirePhoto && localPhotos.length === 0),
-                      onClick: () => onBatchComplete(session, step),
-                    },
-                    step.checked ? "已处理" : checking ? "提交中" : "批量完成",
-                  ),
-                ),
-                step.requirePhoto && !step.checked
-                  ? h(PhotoEvidenceEditor, {
-                      paths: localPhotos,
-                      disabled: Boolean(checkingKey),
-                      onChoose: () => onChoosePhotos(key),
-                      onRemove: (path) => onRemovePhoto(key, path),
-                      onPreview: (path) => onPreviewPhotos(localPhotos, path),
-                    })
-                  : null,
-                step.checked && step.photoUrls?.length
-                  ? h(PhotoEvidencePreview, {
-                      paths: step.photoUrls,
-                      onPreview: (path) =>
-                        onPreviewPhotos(step.photoUrls, path),
-                    })
-                  : null,
-                h(StudentStepPanel, {
-                  session,
-                  step,
-                  checkingKey,
-                  selectedPhotos,
-                  filter: studentFilters[step.id] || "all",
-                  onFilterChange: (filter) => onFilterChange(step.id, filter),
-                  expandedStudentKey,
-                  onToggleStudent,
-                  studentRemarks,
-                  onRemarkChange,
-                  onChoosePhotos,
-                  onRemovePhoto,
-                  onPreviewPhotos,
-                  onResolveStudent,
-                }),
-              );
-            }),
+            { className: "workflow-step__label" },
+            h(Text, { className: "workflow-time" }, "下一项"),
+            h(Text, { className: "workflow-step-name" }, next.name),
           ),
+          h(
+            Text,
+            { className: "workflow-link" },
+            schedule.startOf(next) + " 开始",
+          ),
+        )
+      : null,
+    !dayOpen && previous ? renderStep(previous) : null,
+    h(
+      View,
+      { className: "workflow-day" },
+      h(
+        Button,
+        {
+          className: "workflow-day-toggle",
+          disabled: Boolean(checkingKey),
+          onClick: onToggleDay,
+        },
+        h(Text, null, `全天安排 · ${ordered.length} 个环节`),
+        h(
+          Text,
+          { className: "workflow-overdue" },
+          overdue.length ? `${overdue.length} 项待补` : "",
         ),
+        h(Text, { className: "workflow-link" }, dayOpen ? "收起 ↑" : "展开 ↓"),
+      ),
+      dayOpen
+        ? ordered.map((step) =>
+            step === current
+              ? h(
+                  View,
+                  { className: "workflow-day-current", key: step.id },
+                  h(Text, null, `${schedule.startOf(step)} · ${step.name}`),
+                  h(Text, { className: "workflow-pill" }, "当前环节"),
+                )
+              : renderStep(step),
+          )
+        : null,
+    ),
   );
+}
+
+function workflowRows(step) {
+  return batchRows(
+    step.students || [],
+    "workflow",
+    step.requiresInCare !== false,
+  );
+}
+
+function rosterSummary(rows) {
+  if (!rows.length) return "暂无学生";
+  const counts = new Map();
+  for (const row of rows) {
+    const reason = row.reason || row.manualReason || "可核对";
+    counts.set(reason, (counts.get(reason) || 0) + 1);
+  }
+  const selected = counts.get("可核对") || 0;
+  counts.delete("可核对");
+  return [
+    selected ? `${selected} 人可核对` : "暂无预选学生",
+    ...Array.from(counts, ([reason, count]) => `${count} 人${reason}`),
+  ].join(" · ");
 }
 
 function StudentStepPanel({
@@ -572,15 +879,29 @@ function StudentStepPanel({
   onResolveStudent,
 }) {
   const students = step.students || [];
+  const waiting = awaitingArrival(step);
+  const pending = step.studentSummary?.pendingFollowUps || 0;
+  const identities = identityHints(students);
   const filters = [
     ["all", "全部"],
     ["pending", "待处理"],
+    [
+      "follow",
+      waiting
+        ? pending
+          ? `跟进 / 到店 ${pending + waiting}`
+          : `待到店 ${waiting}`
+        : `待跟进 ${pending}`,
+    ],
     ["completed", "已完成"],
     ["exception", "异常"],
     ["skipped", "跳过"],
   ];
-  const visible = students.filter(
-    (student) => filter === "all" || student.effectiveStatus === filter,
+  const visible = students.filter((student) =>
+    filter === "follow"
+      ? student.effectiveStatus === "exception" &&
+        (!student.followUp || canConfirmArrival(step, student))
+      : filter === "all" || student.effectiveStatus === filter,
   );
   const summary = step.studentSummary || {};
 
@@ -625,7 +946,7 @@ function StudentStepPanel({
               View,
               {
                 className: "student-row__heading",
-                onClick: () => onToggleStudent(key),
+                onClick: () => !checkingKey && onToggleStudent(key),
               },
               h(
                 Text,
@@ -638,10 +959,19 @@ function StudentStepPanel({
                 View,
                 { className: "student-row__main" },
                 h(Text, { className: "student-row__name" }, student.name),
+                identities.has(student.id)
+                  ? h(
+                      Text,
+                      { className: "student-row__pickup" },
+                      identities.get(student.id),
+                    )
+                  : null,
                 h(
                   Text,
                   { className: "student-row__pickup" },
-                  pickupStatusLabel(student.pickupStatus),
+                  student.isAbsent
+                    ? "今日缺勤"
+                    : pickupStatusLabel(student.pickupStatus),
                 ),
               ),
               h(
@@ -650,7 +980,11 @@ function StudentStepPanel({
                 h(
                   Text,
                   { className: "student-row__result-label" },
-                  workflowStatusLabel(student.effectiveStatus),
+                  student.effectiveStatus === "exception"
+                    ? student.followUp
+                      ? "已跟进"
+                      : "待跟进"
+                    : workflowStatusLabel(student.effectiveStatus),
                 ),
                 student.completedAt
                   ? h(
@@ -705,6 +1039,10 @@ function StudentDetail({
   onResolveStudent,
 }) {
   const pending = student.effectiveStatus === "pending";
+  const signup =
+    step.stepKey === "arrive" && student.effectiveStatus === "exception";
+  const canArrive = canConfirmArrival(step, student);
+  const timeline = h(StudentTodayTimeline, { session, studentId: student.id });
   return h(
     View,
     { className: "student-detail" },
@@ -713,7 +1051,7 @@ function StudentDetail({
       { className: "student-detail__title" },
       `${student.name} · 今日托管`,
     ),
-    h(StudentTodayTimeline, { session, studentId: student.id }),
+    signup ? h(ArrivalTotals, { students: step.students }) : timeline,
     student.remark
       ? h(
           View,
@@ -727,6 +1065,97 @@ function StudentDetail({
           onPreview: (path) => onPreviewPhotos(student.photoUrls, path),
         })
       : null,
+    student.effectiveStatus === "exception"
+      ? h(
+          View,
+          { className: "workflow-follow" },
+          h(
+            Text,
+            { className: "workflow-follow__label" },
+            `原异常 · ${formatCheckedTime(student.completedAt)} · ${student.teacher?.name || "教师"}`,
+          ),
+          student.followUp
+            ? h(
+                View,
+                null,
+                h(
+                  Text,
+                  { className: "workflow-follow__label" },
+                  `已跟进 · ${formatCheckedTime(student.followUp.createdAt)} · ${student.followUp.teacherName}`,
+                ),
+                h(Text, null, student.followUp.result),
+              )
+            : h(
+                View,
+                null,
+                h(Textarea, {
+                  value: remark,
+                  placeholder: "补记实际跟进结果，原异常将保留",
+                  maxlength: 500,
+                  className: "student-detail__remark",
+                  disabled,
+                  onInput: (event) =>
+                    onRemarkChange(keyValue, event.detail.value),
+                }),
+              ),
+          !student.followUp || canArrive
+            ? h(
+                View,
+                { className: "workflow-follow__actions" },
+                !student.followUp
+                  ? h(
+                      Button,
+                      {
+                        className:
+                          "workflow-follow__save" +
+                          (canArrive
+                            ? " workflow-follow__save--secondary"
+                            : ""),
+                        disabled: disabled || !remark.trim(),
+                        onClick: () =>
+                          onResolveStudent(session, step, student, "follow-up"),
+                      },
+                      canArrive ? "仅保存跟进" : "保存跟进结果",
+                    )
+                  : null,
+                canArrive
+                  ? h(
+                      Button,
+                      {
+                        className: "workflow-follow__arrival",
+                        disabled:
+                          disabled || (!student.followUp && !remark.trim()),
+                        onClick: () =>
+                          onResolveStudent(
+                            session,
+                            step,
+                            student,
+                            "confirm-arrival",
+                          ),
+                      },
+                      student.followUp ? "确认到店" : "到店并保存",
+                    )
+                  : null,
+              )
+            : null,
+          canArrive
+            ? h(
+                Text,
+                { className: "workflow-follow__tip" },
+                student.followUp
+                  ? "跟进已保存。请见到学生本人后再确认到店。"
+                  : "学生仍在途中时，仅保存跟进。到店后可在此确认。",
+              )
+            : signup && student.pickupStatus === "in_care" && !student.isAbsent
+              ? h(
+                  Text,
+                  { className: "workflow-follow__tip" },
+                  "已到店，其他环节仍需单独核对。",
+                )
+              : null,
+        )
+      : null,
+    signup ? timeline : null,
     pending
       ? h(
           React.Fragment,
@@ -784,6 +1213,31 @@ function StudentDetail({
           ),
         )
       : null,
+  );
+}
+
+function ArrivalTotals({ students }) {
+  const count = (status) =>
+    students.filter(
+      (student) =>
+        (student.isAbsent ? "absent" : student.pickupStatus) === status,
+    ).length;
+  const figures = [
+    ["in_care", "在店"],
+    ["picked_up", "在途"],
+    ["absent", "请假"],
+    ["waiting_pickup", "待接"],
+    ["left", "离店"],
+  ];
+  return h(
+    View,
+    { className: "workflow-arrival-totals" },
+    ...figures.map(([status, label], i) => {
+      const value = count(status);
+      return value || i < 3
+        ? h(Text, { key: status }, `${value} 人${label}`)
+        : null;
+    }),
   );
 }
 
@@ -931,77 +1385,6 @@ function PhotoEvidencePreview({ paths, onPreview }) {
   );
 }
 
-function workflowSummary(sessions) {
-  const steps = sessions.flatMap((session) => session.steps || []);
-  const checked = steps.filter((step) => step.checked).length;
-  return {
-    checked,
-    total: steps.length,
-    percent: steps.length ? Math.round((checked / steps.length) * 100) : 0,
-  };
-}
-
-function findGlobalCurrentStep(sessions) {
-  const active = sessions
-    .map((session) => ({
-      className: session.class.name,
-      step: findSessionCurrentStep(session),
-      session,
-    }))
-    .filter((item) => item.step);
-  return active[0] || null;
-}
-
-function findSessionCurrentStep(session) {
-  const pending = (session.steps || []).filter((step) => !step.checked);
-  if (!pending.length) return null;
-  const now = new Date();
-  const minutes = now.getHours() * 60 + now.getMinutes();
-  return (
-    pending.find((step) => isWithinTimeRange(step.timeRange, minutes)) ||
-    pending[0]
-  );
-}
-
-function isWithinTimeRange(timeRange, minutes) {
-  const matches = String(timeRange || "").match(
-    /(\d{1,2}):(\d{2})\s*[-–—~至]\s*(\d{1,2}):(\d{2})/,
-  );
-  if (!matches) return false;
-  const start = Number(matches[1]) * 60 + Number(matches[2]);
-  const end = Number(matches[3]) * 60 + Number(matches[4]);
-  return minutes >= start && minutes <= end;
-}
-
-function groupSteps(steps) {
-  const groups = [];
-  steps.forEach((step) => {
-    const phase = phaseForStep(step);
-    let group = groups.find((item) => item.key === phase.key);
-    if (!group) {
-      group = { ...phase, steps: [] };
-      groups.push(group);
-    }
-    group.steps.push(step);
-  });
-  return groups;
-}
-
-function phaseForStep(step) {
-  const key = String(step.stepKey || "").toLowerCase();
-  const name = String(step.name || "");
-  if (key.includes("arrive") || /到校|签到|入校/.test(name)) {
-    return { key: "arrival", label: "入校准备" };
-  }
-  if (key.includes("dinner") || /晚餐|午餐|休息|用餐/.test(name)) {
-    return { key: "care", label: "生活照护" };
-  }
-  if (key.includes("leave") || /离校|交接|放学/.test(name)) {
-    return { key: "departure", label: "离校交接" };
-  }
-  return { key: "learning", label: "学习时段" };
-}
-
 function removeCheckedSelections(current, sessions) {
   const next = { ...current };
   sessions.forEach((session) => {
@@ -1111,17 +1494,12 @@ function formatCheckedTime(value) {
   if (!value) return "刚刚";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "刚刚";
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return workflowClock(date.getTime()).clock;
 }
 
-function formatToday() {
-  const date = new Date();
-  const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-  return `${date.getMonth() + 1}月${date.getDate()}日 · ${weekdays[date.getDay()]}`;
-}
-
-function pad(value) {
-  return String(value).padStart(2, "0");
+function formatToday(dateKey) {
+  const [, month, day] = dateKey.split("-").map(Number);
+  return month + "月" + day + "日";
 }
 
 function errorMessage(error, fallback) {

@@ -126,7 +126,7 @@ export class TrainingExportService {
         sheet.addRow({
           teacher: safeCell(assignment.teacher.name),
           phone: safeCell(assignment.teacher.phone ?? ""),
-          campus: safeCell(assignment.campus.name),
+          campus: safeCell(assignment.campus?.name ?? "总部培训"),
           round: assignment.roundNumber,
           assignmentStatus: assignmentStatusLabel[assignment.status],
           course: safeCell(course.snapshot.courseName),
@@ -186,7 +186,7 @@ export class TrainingExportService {
       sheet.addRow({
         teacher: safeCell(item.teacher.name),
         phone: safeCell(item.teacher.phone ?? ""),
-        campus: safeCell(item.assignment.campus.name),
+        campus: safeCell(item.assignment.campus?.name ?? "总部培训"),
         round: item.assignment.roundNumber,
         rating: item.rating,
         reflection: safeCell(item.reflection ?? ""),

@@ -1,4 +1,8 @@
 import {
+  lockActiveConversation,
+  readConversation,
+} from "../messages/conversation-access";
+import {
   BadRequestException,
   ConflictException,
   Injectable,
@@ -200,6 +204,7 @@ export class ParentService {
         },
         data: {
           status: HomeworkStatus.submitted,
+          revision: { increment: 1 },
           content: content || null,
           fileUrls,
           submittedAt,
@@ -332,6 +337,9 @@ export class ParentService {
 
   async confirmNotice(parentId: string, receiptId: string) {
     const receipt = await this.assertParentNoticeReceipt(parentId, receiptId);
+    if (!receipt.notice.requiresConfirmation) {
+      throw new ConflictException("此通知只需查看，无需确认");
+    }
 
     const updated = await this.prisma.$transaction(async (transaction) => {
       await transaction.noticeReceipt.updateMany({
@@ -377,11 +385,13 @@ export class ParentService {
   }
 
   async conversations(parentId: string) {
-    await this.ensureParentConversations(parentId);
+    const permitted = await this.ensureParentConversations(parentId);
+    if (!permitted.length) return { data: [] };
 
     const conversations = await this.prisma.conversation.findMany({
       where: {
         parentId,
+        OR: permitted,
         student: {
           guardians: {
             some: { parentId, status: "active" },
@@ -432,25 +442,9 @@ export class ParentService {
   }
 
   async conversationMessages(parentId: string, conversationId: string) {
-    await this.assertParentConversation(parentId, conversationId);
-
-    await this.prisma.message.updateMany({
-      where: {
-        conversationId,
-        senderId: { not: parentId },
-        readAt: null,
-      },
-      data: {
-        readAt: new Date(),
-      },
-    });
-
-    const messages = await this.prisma.message.findMany({
-      where: { conversationId },
-      orderBy: { createdAt: "asc" },
-    });
-
-    return { data: messages };
+    return this.prisma.$transaction((tx) =>
+      readConversation(tx, conversationId, { parentId }),
+    );
   }
 
   async sendMessage(
@@ -458,11 +452,10 @@ export class ParentService {
     conversationId: string,
     dto: SendParentMessageDto,
   ) {
-    await this.assertParentConversation(parentId, conversationId);
-
     const input = await prepareMessageInput(this.prisma, parentId, dto);
 
     const message = await this.prisma.$transaction(async (transaction) => {
+      await lockActiveConversation(transaction, conversationId, { parentId });
       const created = await transaction.message.create({
         data: {
           conversationId,
@@ -500,9 +493,15 @@ export class ParentService {
       },
     });
 
+    const permitted = [];
     for (const binding of bindings) {
       const teacherId = binding.student.class.teacherId;
       if (!teacherId) continue;
+      permitted.push({
+        studentId: binding.studentId,
+        teacherId,
+        student: { class: { teacherId } },
+      });
 
       await this.prisma.conversation.upsert({
         where: {
@@ -520,6 +519,7 @@ export class ParentService {
         },
       });
     }
+    return permitted;
   }
 
   private async assertParentStudent(
@@ -556,6 +556,7 @@ export class ParentService {
       select: {
         id: true,
         noticeId: true,
+        notice: { select: { requiresConfirmation: true } },
         studentId: true,
         viewedAt: true,
         confirmedAt: true,
@@ -567,28 +568,6 @@ export class ParentService {
     }
 
     return receipt;
-  }
-
-  private async assertParentConversation(
-    parentId: string,
-    conversationId: string,
-  ) {
-    const conversation = await this.prisma.conversation.findFirst({
-      where: {
-        id: conversationId,
-        parentId,
-        student: {
-          guardians: {
-            some: { parentId, status: "active" },
-          },
-        },
-      },
-      select: { id: true },
-    });
-
-    if (!conversation) {
-      throw new NotFoundException("Conversation not found");
-    }
   }
 
   private async unreadCount(conversationId: string, userId: string) {

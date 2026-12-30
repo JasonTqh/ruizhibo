@@ -8,7 +8,9 @@
     "build": "taro build --type weapp --env production",
     "build:h5": "taro build --type h5 --env production",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test scripts/test-*.cjs",
     "test:training-course": "node scripts/test-training-course.cjs",
+    "test:roster": "node scripts/test-roster.cjs",
     "lint": "echo \"teacher miniapp lint pending\"",
     "format": "prettier --write \"src/**/*.{ts,tsx,scss}\""
   },

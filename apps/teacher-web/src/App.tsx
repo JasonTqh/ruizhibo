@@ -583,7 +583,7 @@ function Overview({
             <>
               <div className="plan-heading">
                 <div>
-                  <span>{assignment.campus.name}</span>
+                  <span>{assignment.campus?.name || "总部岗前培训"}</span>
                   <h3>{assignment.currentCourse?.name ?? "本轮课程已完成"}</h3>
                 </div>
                 <strong>{assignment.progressPercent}%</strong>

@@ -21,6 +21,8 @@ import { CreateLessonPlanDto } from "./dto/create-lesson-plan.dto";
 import { CreateNoticeDto } from "./dto/create-notice.dto";
 import { CreateResearchActivityDto } from "./dto/create-research-activity.dto";
 import { CreateTeachingRecordDto } from "./dto/create-teaching-record.dto";
+import { CompleteResearchDto } from "./dto/complete-research.dto";
+import { ConfirmLessonDto } from "./dto/confirm-lesson.dto";
 import { SendTeacherMessageDto } from "./dto/send-teacher-message.dto";
 import {
   CompleteStudentWorkflowStepDto,
@@ -205,6 +207,15 @@ export class TeacherController {
     );
   }
 
+  @Patch("lesson-plans/:lessonPlanId/taught")
+  confirmLesson(
+    @CurrentUser() user: AuthUser,
+    @Param("lessonPlanId") lessonPlanId: string,
+    @Body() dto: ConfirmLessonDto,
+  ) {
+    return this.teacherService.confirmLesson(user.id, lessonPlanId, dto);
+  }
+
   @Get("research-activities")
   researchActivities(
     @CurrentUser() user: AuthUser,
@@ -244,6 +255,15 @@ export class TeacherController {
     );
   }
 
+  @Patch("research-activities/:activityId/attendance")
+  completeResearch(
+    @CurrentUser() user: AuthUser,
+    @Param("activityId") activityId: string,
+    @Body() dto: CompleteResearchDto,
+  ) {
+    return this.teacherService.completeResearch(user.id, activityId, dto);
+  }
+
   @Get("homework")
   homework(@CurrentUser() user: AuthUser) {
     return this.teacherService.homework(user.id);
@@ -273,6 +293,14 @@ export class TeacherController {
   @Get("notices")
   notices(@CurrentUser() user: AuthUser) {
     return this.teacherService.notices(user.id);
+  }
+
+  @Get("classes/:classId/notice-audience")
+  noticeAudience(
+    @CurrentUser() user: AuthUser,
+    @Param("classId") classId: string,
+  ) {
+    return this.teacherService.noticeAudience(user.id, classId);
   }
 
   @Post("notices")

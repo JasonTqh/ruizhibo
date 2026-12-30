@@ -33,3 +33,25 @@
 .training-conclusion { flex:1; padding:18px; border:1px solid #dbe5df; border-radius:16px; color:#59645f; text-align:center; }
 .training-conclusion--active { border-color:#2f8064; background:#eaf5f0; color:#23684f; font-weight:600; }
 .training-safety-card{display:flex;align-items:center;justify-content:space-between;margin-top:18px;padding:22px 24px;color:#315449;background:#edf7f2;border:1px solid #c8e2d7;border-radius:18px;}.training-safety-card__eyebrow,.training-safety-card__title,.training-safety-card__copy{display:block;}.training-safety-card__eyebrow{font-size:18px;opacity:.75;}.training-safety-card__title{margin-top:5px;font-size:27px;font-weight:800;}.training-safety-card__copy{margin-top:6px;font-size:18px;line-height:1.5;}.training-safety-card__badge{padding:8px 12px;color:#fff;background:#b26135;border-radius:99px;font-size:18px;font-weight:800;}.training-safety-card--expiring,.training-safety-card--retraining_required{color:#74472e;background:#fff0df;border-color:#e9c8a6;}.training-safety-card--awaiting_confirmation{color:#5f4a78;background:#f2ecf8;border-color:#d8cae5;}
+.training-tabs--student {
+  grid-template-columns: repeat(3, 1fr);
+}
+.training-placing {
+  margin-top: 20px;
+  padding: 24px;
+  color: #48665a;
+  background: #e8f4ec;
+  border-radius: 16px;
+  font-size: 23px;
+  line-height: 1.65;
+}
+.training-placing .training-section-title {
+  display: block;
+  margin-bottom: 10px;
+  font-weight: 700;
+  font-size: 27px;
+  color: #205842;
+}
+.training-placing .training-primary {
+  margin-top: 18px;
+}

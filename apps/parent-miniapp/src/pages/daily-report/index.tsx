@@ -263,12 +263,12 @@ function section(title, rows, badge = "") {
 }
 
 function teacherNoteSection(note) {
+  // Keep previously published notes readable without suggesting one is due.
+  if (!note?.publishedAt || !note.comment?.trim()) return null;
   return section(
     "老师寄语",
-    note
-      ? [row(note.teacher?.name || "班级老师", note.comment || "")]
-      : [emptyRow("老师暂未发布今日寄语；接送和照护事实仍会实时显示。")],
-    note?.publishedAt ? "已发布" : "",
+    [row(note.teacher?.name || "班级老师", note.comment)],
+    "已发布",
   );
 }
 

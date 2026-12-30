@@ -262,7 +262,12 @@ export class FilesService {
       where: {
         teacherId: userId,
         activeSlot: userId,
-        campus: { trainingFeatureFlag: { enabled: true } },
+        OR: [
+          { scope: "campus", campus: { trainingFeatureFlag: { enabled: true } } },
+          ...(process.env.CENTRAL_TRAINING_ENABLED === "true"
+            ? [{ scope: "central" as const, campusId: null }]
+            : []),
+        ],
       },
       select: {
         courses: {

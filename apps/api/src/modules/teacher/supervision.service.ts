@@ -151,31 +151,24 @@ export class SupervisionService {
     const [items, total] = await this.prisma.$transaction([
       this.prisma.lessonPlan.findMany({
         where,
-        include: recordInclude,
+        include: {
+          ...recordInclude,
+          teachingRecord: { select: { teacherId: true, classId: true } },
+        },
         orderBy: [{ lessonDate: "desc" }, { id: "desc" }],
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),
       this.prisma.lessonPlan.count({ where }),
     ]);
-    const linked = items.length
-      ? await this.prisma.teachingRecord.findMany({
-          where: {
-            class: base.class,
-            tags: { hasSome: items.map((item) => `lesson-plan:${item.id}`) },
-          },
-          select: { teacherId: true, classId: true, tags: true },
-        })
-      : [];
     return {
       data: {
-        items: items.map((item) => ({
+        items: items.map(({ teachingRecord, ...item }) => ({
           ...item,
-          teachingCompleted: linked.some(
-            (record) =>
-              record.teacherId === item.teacherId &&
-              record.classId === item.classId &&
-              record.tags.includes(`lesson-plan:${item.id}`),
+          teachingCompleted: Boolean(
+            teachingRecord &&
+            teachingRecord.teacherId === item.teacherId &&
+            teachingRecord.classId === item.classId,
           ),
         })),
         total,
