@@ -150,9 +150,9 @@ POST /api/parent/conversations/:conversationId/messages
 }
 ```
 
-### 家长查看并确认通知/任务
+### 家长查看通知与确认知晓
 
-`GET /api/parent/notices` 按当前登录家长返回发布回执。每个已绑定孩子各有一条独立回执，状态由 `viewedAt` 和 `confirmedAt` 推导。
+`GET /api/parent/notices` 返回当前家长有权接收的通知。每个孩子各有一份独立回执。`status` 表示回执进度，`pending` 为未查看，`viewed` 为已查看，`confirmed` 为已确认。是否需要确认由 `notice.requiresConfirmation` 决定。
 
 ```json
 {
@@ -165,9 +165,10 @@ POST /api/parent/conversations/:conversationId/messages
       "student": { "id": "<student-id>", "name": "张小明" },
       "notice": {
         "id": "<notice-id>",
-        "kind": "task",
-        "title": "亲子阅读确认",
-        "content": "今晚完成 20 分钟亲子阅读后请确认。",
+        "kind": "notice",
+        "requiresConfirmation": true,
+        "title": "接送地点调整",
+        "content": "明天请在东门接孩子，看到后请确认已知晓。",
         "dueAt": "2026-08-07T12:00:00.000Z",
         "createdAt": "2026-08-06T04:00:00.000Z",
         "class": { "id": "<class-id>", "name": "晚托 A 班" },
@@ -178,7 +179,7 @@ POST /api/parent/conversations/:conversationId/messages
 }
 ```
 
-家长打开详情时标记查看，完成阅读或任务后显式确认：
+点「查看详情」时调用 `view`。普通通知查看后即结束。重要通知和历史任务查看后显示「待确认」，点「确认已知晓」时调用 `confirm`。确认只表示家长已知晓。
 
 ```http
 POST /api/parent/notice-receipts/:receiptId/view
@@ -186,7 +187,9 @@ POST /api/parent/notice-receipts/:receiptId/confirm
 Authorization: Bearer <parent-token>
 ```
 
-两个写接口均幂等，并保留首次查看、首次确认时间。确认会在尚未查看时同时补上 `viewedAt`。家长只能操作自己当前仍绑定孩子的回执，跨家长访问返回 `NOT_FOUND`。
+对普通通知调用 `confirm` 返回 `409 Conflict`，不会写入查看或确认时间。允许的写入均幂等，保留首次查看、首次确认时间。直接确认重要通知时，若尚未查看会同时补上 `viewedAt`。跨家长访问、已解绑或已取消通知权限时返回 `404 Not Found`。
+
+家长端把未查看的回执计入「未读通知」，只把已查看且仍需确认的回执计入「待确认通知」。旧接口缺少 `requiresConfirmation` 时，两端都按需确认处理。
 
 ## 3. 教师端 API
 
@@ -201,6 +204,8 @@ POST /api/teacher/workflow/:sessionId/steps/:stepId/batch-complete
 POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/complete
 POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/skip
 POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/exception
+POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/follow-up
+POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/confirm-arrival
 
 GET  /api/teacher/pickup/today
 POST /api/teacher/pickup/batch/picked-up
@@ -208,6 +213,7 @@ POST /api/teacher/pickup/batch/arrived
 POST /api/teacher/pickup/students/:studentId/picked-up
 POST /api/teacher/pickup/students/:studentId/arrived
 POST /api/teacher/pickup/students/:studentId/left
+GET  /api/teacher/pickup/students/:studentId/checkout-result
 
 GET  /api/teacher/teaching-records
 POST /api/teacher/teaching-records
@@ -218,17 +224,20 @@ GET   /api/teacher/lesson-plans
 POST  /api/teacher/lesson-plans
 PATCH /api/teacher/lesson-plans/:lessonPlanId
 PATCH /api/teacher/lesson-plans/:lessonPlanId/status
+PATCH /api/teacher/lesson-plans/:lessonPlanId/taught
 
 GET   /api/teacher/research-activities
 POST  /api/teacher/research-activities
 PATCH /api/teacher/research-activities/:activityId
 PATCH /api/teacher/research-activities/:activityId/participation
+PATCH /api/teacher/research-activities/:activityId/attendance
 
 GET  /api/teacher/homework
 POST /api/teacher/homework
 PATCH /api/teacher/homework-submissions/:submissionId
 
 GET  /api/teacher/notices
+GET  /api/teacher/classes/:classId/notice-audience
 POST /api/teacher/notices
 GET  /api/teacher/notices/:noticeId/receipts
 
@@ -239,7 +248,11 @@ POST /api/teacher/conversations/:conversationId/messages
 
 教师端接口必须登录，且角色必须是 `teacher`。老师只能访问自己负责班级的数据。
 
+工作台的 `GET /api/teacher/dashboard` 按当前带班关系列出校区、班级与在读人数。每班的 `workflow` 在当日流程尚未建立时为 `null`，建立后返回 `stepCount`、`uncheckedStepCount` 和 `pendingFollowUps`。读取工作台不会创建流程实例。
+
 ### 家校沟通图片消息
+
+教师和家长的会话列表都按当前带班关系和有效监护关系过滤。详情、标记已读及发送均在事务内重新检查关系。原教师不再负责该生或监护人解绑后，原会话读写返回 `404`。同一教师名下转班沿用原会话，新教师与家长使用独立会话。
 
 教师端与家长端的消息发送接口同时支持文字和图片。图片必须先由当前发送者通过 `POST /api/files` 上传，且上传场景必须为 `scene: "message"`。
 
@@ -261,7 +274,17 @@ Content-Type: application/json
 - 图片消息可选填 `content` 作为说明；未填写时服务端保存为 `[图片]`，便于会话列表展示摘要。
 - 对方读取会话详情后，图片消息与文字消息一样更新 `readAt`。
 
-教研活动按教师任教班级所属校区隔离。查询支持 `type=all|discussion|observation|training` 和 `scope=upcoming|mine|all`；草稿仅组织者可见。活动只有组织者可以编辑、发布、结束或取消，同校区其他教师可以报名和取消报名，出席状态由后续管理能力确认。
+教研活动按教师任教班级所属校区隔离。查询支持 `type=all|discussion|observation|training` 和 `scope=upcoming|mine|all`；草稿仅组织者可见。活动只有组织者可以编辑、发布、结束或取消，同校区其他教师可以报名和取消报名。活动开始后由组织者调用 `PATCH /api/teacher/research-activities/:activityId/attendance` 完成点名并结束活动。请求包含教师编号数组 `attendedIds` 和 `absentIds`，两者不能重叠，合并后须与当前未取消报名名单完全一致。名单已变或活动不可点名时返回 `409`。响应区分 `participantCount`、`attendedCount`、`absentCount` 与 `attendanceTakenAt`。没有点名记录的历史活动实到和缺席数为 `null`。
+
+### 授课与教学记录
+
+1. 已发布且尚无授课时间的教案归入待授课。课程日期到达后，负责教师用 `PATCH /api/teacher/lesson-plans/:lessonPlanId/taught` 和 `planUpdatedAt` 确认授课。版本使用列表中的 `updatedAt`。确认后保留 `taughtAt`，归档后移出待办，恢复为已发布时保留该时间。
+2. 关联补记使用 `POST /api/teacher/teaching-records`，携带 `lessonPlanId` 与确认授课后最新的 `planUpdatedAt`。首次保存核对作者、班级、版本和授课状态。同一教案重试返回已有记录和 `alreadySaved: true`，不会再生成一条。独立记录省略这两个字段。
+3. `lesson-plan:` 前缀只用于迁移识别，新增记录携带此标签返回 `400`。旧小程序的标签式补记需要升级。
+
+### 成长反馈
+
+`POST /api/teacher/students/:studentId/growth-records` 省略 `visibleToParent` 时按 `false` 保存。明确选择家长可见后，仍需该生家长具备成长查看权限。
 
 教师成长反馈列表：
 
@@ -294,7 +317,11 @@ Content-Type: application/json
 
 - `photoUrls` 最多包含 3 张图片。
 - 当步骤的 `requirePhoto` 为 `true` 时，未提供照片会返回 `400`，不会写入打卡结果。
-- 旧 `/check` 保持兼容，重新解释为批量完成所有 active、非缺勤且仍为 `pending` 的学生；不会覆盖已完成、跳过或异常事实。
+- 旧 `/check` 沿用批量处理逻辑，只完成符合环节条件的在读、未请假、待处理学生。步骤中的 `requiresInCare` 为真时须属于当前班级，已在本校区到店且尚未离店。接送、在途和离校等有独立状态的环节不要求在店，自定义步骤默认要求在店。
+- `POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/follow-up` 接收 1–500 字的 `result`。每条异常仅能追加一次处理结果。原始异常保留，`followUp` 另列处理结果、时间和经办人，`studentSummary.pendingFollowUps` 独立于环节完成状态计数。
+- `POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/confirm-arrival` 仅供当日带班教师当面核实后使用。学生须在本班在读，已由教师接到、仍在途、未缺勤，且有 `arrive` 环节异常。今日流程的学生项另含 `isAbsent`，用于识别接到后登记的缺勤。
+- 尚无跟进时提交 `{"result":"已核实学生到店"}`，跟进结果必填且至多 500 字。已有跟进时只提交 `{}`，保留原结果、时间与经办人。新增跟进、教师接送到店、关联考勤与审计在同一事务内办理。成功返回 `data.followUp` 和 `data.arrival`。不会替学生完成其他环节。
+- 重复到店、再次提交已有跟进或接送状态不符会返回 `409`。请求结果不明确时先重新读取今日流程，核对学生的 `followUp`、`pickupStatus` 与 `pickupArrivedAt`，避免自动重发。
 - `WorkflowStep.checked` 表示所有需要处理的学生均已离开 `pending`，每次操作后自动同步；普通流程不再自动生成 `GrowthRecord`。
 
 学生级操作：
@@ -307,7 +334,7 @@ POST /api/teacher/workflow/:sessionId/steps/:stepId/students/:studentId/exceptio
 Authorization: Bearer <teacher-token>
 ```
 
-- `batch-complete` 可选传 `studentIds`；不传表示当前步骤全部 eligible + pending 学生。整批在同一事务完成，非法学生或显式包含缺勤学生时整批失败。
+- `batch-complete` 可选传 `studentIds`；不传表示当前步骤全部 eligible + pending 学生。整批在同一事务内完成。显式名单包含重复、已处理、已转班、请假或不满足在店要求的学生时，整批拒绝。
 - 单人只允许 `pending → completed|skipped|exception`。重复处理或试图改写终态返回 `409`；`skip`、`exception` 的 `remark` 必填。
 - 个人 `photoUrls` 最多 3 张，去重后必须属于当前教师、`scene=workflow` 且是图片；个人操作不机械继承班级 `requirePhoto`。
 - 所有写接口验证 session、step、负责教师、学生班级与 active 状态，拒绝跨班 IDOR；当天缺勤学生返回 `409`。
@@ -349,7 +376,7 @@ Authorization: Bearer <teacher-token>
 
 各类型使用独立 DTO：用餐要求 `mealSlot=snack|dinner` 和受控 `value`；饮水每次新增数量 1；休息要求受控状态并可带合理范围的 `durationMinutes`；情绪允许当天多次；异常必须填写事实备注，可带受控类别、非医疗处理、`needsAttention` 和照片。用餐/休息在同一业务日更新原记录，异常无更新或删除接口。
 
-批量接口必须显式传 `classId` 与 `studentIds`，不会因省略学生列表而危险地提交全班。服务会先完整验证教师班级、学生 active 状态、当天缺勤和离店时间，再在同一事务内全部写入；用餐/休息只补齐尚无记录的学生，不覆盖已有 `little/refused` 等例外。
+批量接口必须显式传 `classId` 与 `studentIds`，新版教师端同时提供 `date`（中国业务日），跨日提交会被拒绝。批量操作只接受本班在店的学生，不会因省略学生列表而危险地提交全班。服务会先完整验证教师班级、学生 active 状态、当天缺勤和离店时间，再在同一事务内全部写入；用餐/休息只补齐尚无记录的学生，不覆盖已有 `little/refused` 等例外。
 
 所有图片必须先通过 `POST /api/files` 使用 `scene=care` 上传。保存记录时会验证 URL 对应的 `FileAsset` 存在、属于当前教师、scene 正确且 MIME 为图片；`message/homework/workflow/care` 之间不能交叉引用。
 
@@ -468,10 +495,19 @@ Authorization: Bearer <teacher-token>
 
 `batch/picked-up` 只接受待接学生，`batch/arrived` 只接受已登记学校接到的学生。整批先完成权限、请假和状态预检，再在一个事务内写入；任一学生不合法时整批拒绝，不会部分成功。
 
-正常离店必须选择当前有效且已授权的监护人或非账号型授权接送人：
+新版教师端从 `GET /api/teacher/pickup/today` 取得 `teacherId` 和业务日期。离店时同时提交 `operationId`（16–80 位英文字母、数字、下划线或连字符）、`classId`、`date`（YYYY-MM-DD）。为兼容旧调用方，这三项允许一起省略。操作编号仅可复用在同一次交接上。
+
+回执不明时，先调用 `GET /api/teacher/pickup/students/:studentId/checkout-result?operationId=…&classId=…&date=YYYY-MM-DD`。返回的 `status` 为 `confirmed` 表示本次已记账，`other` 表示另一次交接已记账，`missing` 表示尚无记录。前两种附带 `record`。查询失败时继续锁定提交，明确未写入后再刷新名单并手选接送人。
+
+正常离店必须选择当前有效且已授权的监护人或非账号型授权接送人。
+
+同一校区内当日转班后，新班教师刷新名单即可沿用当天在本校区的到店记录办理离店、现场批量打卡和批量照护。原到店记录保留原班级与经办人，离店记录写入当前班级和实际经办人。原班级名单、原任教师权限和其他校区的到店记录均不能用于办理。
 
 ```json
 {
+  "operationId": "checkout_20261224_0001",
+  "classId": "<class-id>",
+  "date": "2026-12-24",
   "status": "normal",
   "pickupPersonType": "guardian",
   "pickupPersonId": "<student-guardian-id>",
@@ -504,9 +540,20 @@ Authorization: Bearer <parent-token>
 
 家长必须与学生存在 active `StudentGuardian` 关系；跨家庭访问返回 `404`。今日接口同时读取当天 `AttendanceEvent.absence`，返回 `status = absent` 和可选 `absenceRemark`，确保与教师端一致。历史记录保留送达人/接送人快照和经办教师，电话在家长响应中掩码展示，临时/异常状态、原因和处理结果不会被隐藏。
 
-### 发布通知/家长任务
+### 发布家长通知与查询回执
 
-这里的 `task` 表示需要家长查看并确认的待办事项；学生学业作业仍使用 `HomeworkAssignment`。
+教师通过 `POST /api/teacher/notices` 发布家长通知。`kind` 和 `requiresConfirmation` 均可省略，默认发布普通通知。新记录统一保存为 `kind = notice`。学生作业仍使用 `HomeworkAssignment`。
+
+| 请求参数 | 处理结果 |
+| --- | --- |
+| `kind` 省略或为 `notice`，`requiresConfirmation` 省略或为 `false` | 普通通知，查看即可。指定截止时间 `dueAt` 返回 `400 Bad Request` |
+| `kind` 省略或为 `notice`，`requiresConfirmation = true` | 重要通知，需要家长确认，可选填确认截止时间 `dueAt` |
+| 旧客户端传 `kind = task`，`requiresConfirmation` 省略或为 `true` | 转成需确认的 `notice`，保留传入的 `dueAt` |
+| `kind = task` 且 `requiresConfirmation = false` | 参数冲突，返回 `400 Bad Request` |
+
+升级前已发布的通知和任务均保留原 `kind` 并继续要求确认。历史回执及时间不变。
+
+先读 `GET /api/teacher/classes/:classId/notice-audience`，核对 `studentCount`、`coveredCount`、`receiptCount` 和 `excluded`（学生编号、姓名与原因）。发送时将返回的 `version` 作为 `audienceVersion`。服务端在发布事务中重新核对名单，即使人数相同，接收人变化也会返回 `409`。旧调用方可省略版本，新端每次发布都传入该字段。
 
 ```http
 POST /api/teacher/notices
@@ -515,23 +562,25 @@ Content-Type: application/json
 
 {
   "classId": "<class-id>",
-  "kind": "task",
-  "title": "亲子阅读确认",
-  "content": "今晚完成 20 分钟亲子阅读后请确认。",
+  "requiresConfirmation": true,
+  "audienceVersion": "<64-character-version-from-preview>",
+  "title": "接送地点调整",
+  "content": "明天请在东门接孩子，看到后请确认已知晓。",
   "dueAt": "2026-08-07T12:00:00.000Z"
 }
 ```
 
-`kind` 支持 `notice`、`task`；`dueAt` 可选。发布时会为班级内每个有效学生的每位有效家长创建一条回执快照。没有任何有效接收家长时返回 `BAD_REQUEST`，部分学生未绑定家长时通过 `unboundStudentCount` 提醒教师。
+发布时为班级内每名在读学生的每位有效接收家长创建一份回执。没有有效接收人时返回 `400 Bad Request`。`unboundStudentCount` 表示无有效接收人的学生数，包括尚未绑定家长、家长账号停用或未开启通知权限。
 
-教师发布列表包含回执汇总：
+`GET /api/teacher/notices` 列表和发布响应均包含 `receiptSummary`。下例共 8 份回执，5 份已查看，其中 3 份已确认。教师端的 `pendingCount` 统计所有需确认且尚未确认的回执，包含 3 份未查看和 2 份已查看未确认。普通通知的 `pendingCount` 和 `confirmedCount` 均为 0，未查看数为 `totalCount - viewedCount`。
 
 ```json
 {
   "id": "<notice-id>",
-  "kind": "task",
-  "title": "亲子阅读确认",
-  "content": "今晚完成 20 分钟亲子阅读后请确认。",
+  "kind": "notice",
+  "requiresConfirmation": true,
+  "title": "接送地点调整",
+  "content": "明天请在东门接孩子，看到后请确认已知晓。",
   "dueAt": "2026-08-07T12:00:00.000Z",
   "createdAt": "2026-08-06T04:00:00.000Z",
   "unboundStudentCount": 1,
@@ -545,7 +594,7 @@ Content-Type: application/json
 }
 ```
 
-查看逐位家长回执：
+以下为逐位家长回执查询及部分返回字段。
 
 ```http
 GET /api/teacher/notices/:noticeId/receipts
@@ -557,8 +606,9 @@ Authorization: Bearer <teacher-token>
   "data": {
     "notice": {
       "id": "<notice-id>",
-      "kind": "task",
-      "title": "亲子阅读确认",
+      "kind": "notice",
+      "requiresConfirmation": true,
+      "title": "接送地点调整",
       "class": { "id": "<class-id>", "name": "晚托 A 班" }
     },
     "summary": {
@@ -622,12 +672,13 @@ Authorization: Bearer <teacher-token>
 Content-Type: application/json
 
 {
+  "revision": 1,
   "status": "reviewed",
   "remark": "完成认真，继续保持！"
 }
 ```
 
-批改后家长重新请求 `GET /api/parent/children/:studentId/homework` 即可看到 `reviewedAt` 和 `remark`。
+`revision` 必填，使用 `GET /api/teacher/homework` 中当前提交的版本号。每次家长提交或重交都会增加版本号。批改时按提交版本和状态核对，过期版本返回 `409`，须重新阅读后确认评语。批改后家长重新请求 `GET /api/parent/children/:studentId/homework` 即可看到 `reviewedAt` 和 `remark`。
 
 ## 4. 管理后台 API
 
@@ -1271,8 +1322,8 @@ Authorization: Bearer <admin-token>
 - 流程模板创建和更新
 - 教师流程打卡
 - 教学记录、成长反馈、作业创建、家长提交和教师批改
-- 教师发布通知/任务
-- 家长确认通知/任务
+- 教师发布家长通知
+- 家长确认知晓重要通知或历史任务
 
 ### 校区主管只读教学查询
 
@@ -1281,7 +1332,7 @@ Authorization: Bearer <admin-token>
 - `GET /api/teacher/supervision/lesson-plans`、`teaching-records`：只读分页查询。可按 `teacherId`、`classId`、`from`、`to` 搜索；可选 `campusId` 只能来自管理校区。`page>=1`、`pageSize=1..100`，默认20。日期仅含年月日时按北京时间完整自然日处理。
 - `GET /api/teacher/supervision/lesson-plans/:id`、`teaching-records/:id`：详情重新核验岗位、管理校区和记录公开状态；跨校区或私密记录返回404，非主管返回403。
 - 备课仅展示当前已发布，或有 `publishedAt` 证据的归档记录；当前草稿始终不进入主管列表或详情。首次发布由教师创建、编辑、状态变更和后台状态变更四条写入路径维护。迁移仅回填当前已发布及有明确发布审计的历史教案；无法确认曾发布的归档仍仅本人可见。
-- 教学记录保存即生效；已发布备课若有同教师同班级且带 `lesson-plan:<id>` 标签的教学记录，返回 `teachingCompleted=true`，否则显示待补齐。个人接口及写权限保持本人所有权约束；主管接口不提供修改、删除或代补齐。
+- 教学记录以唯一的 `lessonPlanId` 关联教案。主管只读查询按正式关联返回 `teachingCompleted`，按 `taughtAt` 区分待授课与待补齐。主管接口不提供修改、删除或代补齐。
 
 ### 培训课程可选覆盖在用版本
 
@@ -1294,3 +1345,33 @@ Authorization: Bearer <admin-token>
 - `TrainingCourseAttempt.snapshotId` 记录该次学习尝试对应版本，后台历史展示按尝试自己的快照解释章节和考核。
 - 课程详情新增 `course.snapshotId`。学习开始、章节完成、测验提交、实操提交和安全确认请求支持 `snapshotId`；更新后的版本强制核对该字段，旧页面需重新进入。写入在教师级事务锁内重新核验当前尝试、快照和任务状态，防止覆盖与学习/确认并发串写。
 - 课程更新通知提示重新进入课程。安全课程更新若从待确认回退学习，原待确认资格失效并保留历史，再按新版本重新核验。
+
+### 教师自主入职与岗位分配
+
+默认关闭自主注册及总部培训。完整规则及验收边界见 `docs/teacher-onboarding-pr01.md`。
+
+| 方法与路径 | 授权与用途 |
+| --- | --- |
+| GET /auth/teacher-registration-config | 获取注册和总部培训开关状态 |
+| POST /auth/teacher-registration-phone | bindingToken（教师微信绑定凭证）、phoneCode（微信授权 code），返回短期 registrationToken；受注册开关及限流保护 |
+| POST /auth/teacher-register | registrationToken、invitationToken、name；事务注册并初始化总部培训，重复请求返回同一账号；不接收客户端手机号 |
+| GET /teacher/onboarding/me | 当前教师的入职阶段、业务访问资格、培训摘要、安全资格；未上岗可访问 |
+| GET /admin/onboarding/teachers | 管理员查看非历史兼容教师及入职/培训/岗位状态 |
+| POST /admin/onboarding/teachers/:id/training | 管理员为培训中的预建教师初始化总部培训 |
+| POST /admin/onboarding/teachers/:id/placement | 管理员提交 campusId、position（teacher/supervisor）、classIds、reason；复核资格并原子分配/调岗 |
+| POST /admin/onboarding/teachers/:id/suspend | 管理员提交 reason；暂停并解除当前岗位 |
+| POST /admin/onboarding/teachers/:id/withdraw | 管理员提交 reason；终止入职并解除岗位 |
+| GET /admin/onboarding/teachers/:id/history | 管理员查看任职历史；变更原因及操作审计保留在 AuditLog |
+| GET /admin/onboarding/invitations | 管理员读取邀请列表，不返回凭证明文或摘要 |
+| POST /admin/onboarding/invitations | 管理员提交可选 sourceCampusId、validDays（1–30，默认 7）、maxUses（1–500，默认 50）；一次性返回 token、path |
+| POST /admin/onboarding/invitations/:id/qrcode | 管理员提交 token，经摘要核验后生成微信小程序码 |
+| POST /admin/onboarding/invitations/:id/revoke | 管理员撤销邀请；不影响既有注册教师 |
+
+教师业务接口默认要求 active、employed、on_duty、七门培训完成、有效安全资格、当前任职及与任职一致的班级/主管授权。仅迁移时显式标记的历史教师继续原授权策略。返回统一 `{ data: ... }`；未上岗访问业务返回 403，冲突返回 409，未匹配/无效邀请返回 400。管理员及家长的原身份接口不变。
+
+### 教师学院进度与入职首屏
+
+- `GET /api/admin/training/practical/pending` 和 `GET /api/teacher/training/practical/pending` 返回等待实操确认的课程。具有全局实操确认权限的人可查看总部岗前培训和校区培训。其余人员仅能查看获授权校区的课程及本人直接带教的校区任务。两者都没有时返回 403。
+- `GET /api/teacher/onboarding/me` 提供 `canAccessBusiness`、`onboarding.qualifiedAssignmentId` 和各轮次的 `type`、`active`、`roundNumber`。课程按顺序返回，名称取自 `snapshot.courseName`。
+- `GET /api/teacher/training/home` 与 `GET /api/teacher/training/current` 按 `completed` 统计已完成课程。实操和安全待确认单独展示。学院首页的 `canReviewPractical` 决定带教入口，已合格且没有当前任务时可从 `onboardingResult` 读取本轮结果和岗位安排状态。
+- `GET /api/teacher/training/library` 的 `lockedReason` 说明受限原因。课程尝试返回 `quizPassed` 和 `attemptsRemaining`，不限次数时剩余次数为 `null`。有效学习心跳的 `progress` 带回尝试编号、累计秒数和已入库章节进度。客户端仅根据服务端确认值更新进度。

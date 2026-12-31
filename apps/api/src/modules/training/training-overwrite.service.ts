@@ -286,6 +286,7 @@ export class TrainingOverwriteService {
           data: {
             teacherId: course.assignment.teacherId,
             campusId: course.assignment.campusId,
+            scope: course.assignment.scope,
             assignmentId: course.assignmentId,
             courseAttemptId: old.id,
             actorId,

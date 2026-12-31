@@ -155,9 +155,10 @@ $env:TARO_APP_API_BASE_URL="https://api.ruizhibo.com/api"
 $env:TARO_APP_AUTH_MODE="wechat"
 pnpm --filter @ruizhibo/teacher-miniapp build
 pnpm --filter @ruizhibo/parent-miniapp build
+pnpm verify:miniapp-release
 ```
 
-分别将 `apps/teacher-miniapp/dist`、`apps/parent-miniapp/dist` 导入微信开发者工具，确认项目使用对应小程序 AppID 后上传体验版。
+校验仅针对正式域名体验包。分别将 `apps/teacher-miniapp/dist`、`apps/parent-miniapp/dist` 导入微信开发者工具，确认项目使用对应小程序 AppID，并核对目标 API 已兼容将要体验的功能后上传体验版。`.local-trial` 下的本机验收包包含模拟身份入口，不能用于上传。
 
 ## 6. 数据与回滚
 

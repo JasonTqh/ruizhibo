@@ -33,12 +33,16 @@
     "verify:pickup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-pickup.ps1",
     "verify:observability": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-observability.ps1",
     "verify:training-media": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-training-media.ps1",
-    "test:training": "tsx --test src/modules/training/training.domain.spec.ts src/modules/training/training-course.sanitizer.spec.ts src/modules/training/training-access.service.spec.ts src/modules/files/files.training-access.spec.ts",
+    "test:teacher-review": "pnpm build && node --test dist/modules/*/*.spec.js",
+    "test:teacher-review:integration": "pnpm build && node --test --test-concurrency=1 scripts/verify-enterprise.integration.cjs scripts/verify-operations.integration.cjs scripts/verify-instruction.integration.cjs",
+    "test:training": "tsx --test src/modules/training/training-teacher.service.spec.ts src/modules/training/training.domain.spec.ts src/modules/training/training-course.sanitizer.spec.ts src/modules/training/training-access.service.spec.ts src/modules/files/files.training-access.spec.ts",
     "verify:training-api": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-training-api.ps1",
     "verify:training-isolation": "node scripts/verify-training-isolation.mjs",
     "verify:training-feature-flag": "node scripts/verify-training-feature-flag.mjs",
     "verify:training-load": "node scripts/verify-training-load.mjs",
-    "verify:all": "pnpm verify:admin && pnpm verify:teacher && pnpm verify:parent && pnpm verify:workflow-images && pnpm verify:student-workflow && pnpm verify:pickup && pnpm verify:care-records && pnpm verify:daily-report"
+    "verify:all": "pnpm verify:admin && pnpm verify:teacher && pnpm verify:parent && pnpm verify:workflow-images && pnpm verify:student-workflow && pnpm verify:pickup && pnpm verify:care-records && pnpm verify:daily-report",
+    "test:onboarding": "pnpm build && node --test dist/modules/auth/teacher-duty.spec.js",
+    "test:onboarding:integration": "pnpm build && node --test scripts/verify-onboarding.integration.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.864.0",

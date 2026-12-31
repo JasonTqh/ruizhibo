@@ -1,19 +1,32 @@
 import { NoticeKind } from "@prisma/client";
 import {
+  IsBoolean,
   IsDateString,
   IsEnum,
   IsOptional,
   IsString,
   MaxLength,
   MinLength,
+  ValidateIf,
 } from "class-validator";
 
 export class CreateNoticeDto {
   @IsString()
   classId!: string;
 
+  @IsOptional()
+  @IsString()
+  @MinLength(64)
+  @MaxLength(64)
+  audienceVersion?: string;
+
+  @ValidateIf((_, value) => value !== undefined)
   @IsEnum(NoticeKind)
-  kind!: NoticeKind;
+  kind?: NoticeKind;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsBoolean()
+  requiresConfirmation?: boolean;
 
   @IsString()
   @MinLength(1)

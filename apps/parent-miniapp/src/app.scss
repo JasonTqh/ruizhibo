@@ -18,6 +18,18 @@ button[disabled] {
   opacity: 0.62;
 }
 
+.weui-tabbar__icon:not([src]) {
+  display: none;
+}
+
+// Taro H5 anchors the badge to the missing icon in text-only tabs.
+.weui-tabbar__icon:not([src]) + .taro-tabbar-badge {
+  left: 1.1em;
+  right: auto !important;
+  transform: translateY(-25%);
+  white-space: nowrap;
+}
+
 // Native inputs otherwise retain WeChat's short default content box.
 input,
 textarea {

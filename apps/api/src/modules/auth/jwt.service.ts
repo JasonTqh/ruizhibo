@@ -46,6 +46,26 @@ export class JwtService {
     return payload as WechatBindingPayload;
   }
 
+  signTeacherRegistration(payload: { openid: string; phone: string }) {
+    return this.signPayload(
+      { type: "teacher_registration", ...payload },
+      10 * 60,
+    );
+  }
+
+  verifyTeacherRegistration(token: string) {
+    const payload = this.verifyPayload(token);
+    if (
+      payload.type !== "teacher_registration" ||
+      typeof payload.openid !== "string" ||
+      typeof payload.phone !== "string" ||
+      !/^1\d{10}$/.test(payload.phone)
+    ) {
+      throw new UnauthorizedException("手机号验证凭证无效，请重新授权");
+    }
+    return { openid: payload.openid, phone: payload.phone };
+  }
+
   private signPayload(
     payload: Record<string, unknown>,
     expiresInSeconds: number,

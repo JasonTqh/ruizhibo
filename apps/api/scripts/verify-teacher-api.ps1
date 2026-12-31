@@ -107,14 +107,19 @@ if ($IncludeWrites) {
   } -ExpectedStatus 201
   Assert-True (@($homework.Body.data.submissions).Count -ge 1) "Homework did not create submissions"
 
+  $audience = Invoke-Api -Method "GET" -Path "/teacher/classes/$classId/notice-audience" -Token $teacherToken
+  Assert-True ($audience.Body.data.receiptCount -ge 1) "No eligible notice recipients"
   $notice = Invoke-Api -Method "POST" -Path "/teacher/notices" -Token $teacherToken -Body @{
     classId = $classId
-    kind = "task"
+    kind = "notice"
+    requiresConfirmation = $true
+    audienceVersion = $audience.Body.data.version
     title = "verify-notice-$suffix"
     content = "Automated notice verification"
     dueAt = (Get-Date).AddDays(1).ToString("o")
   } -ExpectedStatus 201
   Assert-True ($notice.Body.data.receiptSummary.totalCount -ge 1) "Notice did not create receipts"
+  Assert-True ($notice.Body.data.requiresConfirmation -eq $true) "Important notice must require confirmation"
   $receipts = Invoke-Api -Method "GET" -Path "/teacher/notices/$($notice.Body.data.id)/receipts" -Token $teacherToken
   Assert-True (@($receipts.Body.data.receipts).Count -ge 1) "Notice receipts were not readable"
 
@@ -126,7 +131,12 @@ if ($IncludeWrites) {
 
   $uncheckedStep = $null
   foreach ($session in @($workflow.Body.data)) {
-    $candidate = @($session.steps | Where-Object { -not $_.checked -and -not $_.requirePhoto }) | Select-Object -First 1
+    $candidate = @($session.steps | Where-Object {
+      $pending = @($_.students | Where-Object { $_.effectiveStatus -eq "pending" })
+      $notPresent = @($pending | Where-Object { $_.pickupStatus -ne "in_care" })
+      -not $_.checked -and -not $_.requirePhoto -and $pending.Count -gt 0 -and
+        (-not $_.requiresInCare -or $notPresent.Count -eq 0)
+    }) | Select-Object -First 1
     if ($candidate) {
       $uncheckedStep = @{ SessionId = $session.id; StepId = $candidate.id }
       break
@@ -136,7 +146,7 @@ if ($IncludeWrites) {
     $checked = Invoke-Api -Method "POST" -Path "/teacher/workflow/$($uncheckedStep.SessionId)/steps/$($uncheckedStep.StepId)/check" -Token $teacherToken -Body @{} -ExpectedStatus 201
     Assert-True ($checked.Body.data.checked -eq $true) "Workflow step was not checked"
   } else {
-    Write-Step "No unchecked non-photo workflow step remains; workflow write check skipped"
+    Write-Step "No eligible pending workflow step can be completed in full; workflow write check skipped"
   }
 }
 

@@ -1,5 +1,5 @@
 // @ts-nocheck
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { Button, Image, RichText, Text, Video, View } from "@tarojs/components";
 import Taro, { useDidShow, useRouter } from "@tarojs/taro";
 import { teacherRequest } from "../../api";
@@ -11,18 +11,28 @@ export default function TrainingLibraryPage() {
   const [course, setCourse] = useState(null);
   const [assets, setAssets] = useState({});
   const [error, setError] = useState("");
+  const requestRef = useRef(0);
 
   async function load() {
+    const request = ++requestRef.current;
+    setCourse(null);
+    setAssets({});
     setError("");
     try {
       if (!id) throw new Error("缺少课程信息，请返回教师学院重新选择课程");
       const courses = await teacherRequest("/teacher/training/library", {
         timeout: 15000,
       });
+      if (request !== requestRef.current) return;
       const selected = courses.find((item) => item.id === id);
       if (!selected) throw new Error("课程资料不存在或已停用");
       if (selected.formalLocked)
-        throw new Error(selected.lockedReason || "请先完成上一门必修课程");
+        throw new Error(
+          selected.lockedReason ||
+            (selected.formalCourseId
+              ? "请先完成上一门必修课程"
+              : "课程未包含在当前培训计划中"),
+        );
       setCourse(selected);
       const ids = [
         ...new Set(
@@ -39,8 +49,9 @@ export default function TrainingLibraryPage() {
           return [assetId, resolveApiAssetUrl(access.url)];
         }),
       );
-      setAssets(Object.fromEntries(pairs));
+      if (request === requestRef.current) setAssets(Object.fromEntries(pairs));
     } catch (cause) {
+      if (request !== requestRef.current) return;
       setError(cause instanceof Error ? cause.message : "课程资料加载失败");
     }
   }

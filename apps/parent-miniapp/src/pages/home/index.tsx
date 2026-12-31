@@ -1,8 +1,14 @@
 // @ts-nocheck
 import React, { useRef, useState } from "react";
 import { Image, Text, View } from "@tarojs/components";
-import Taro, { useDidShow } from "@tarojs/taro";
+import Taro, { useDidHide, useDidShow } from "@tarojs/taro";
 import { parentRequest } from "../../api";
+import {
+  communicationSummary,
+  loadNotices,
+  openCommunication,
+  syncCommunicationBadge,
+} from "../../communication";
 import { resolveApiAssetUrl } from "../../config";
 import "./index.scss";
 
@@ -33,6 +39,7 @@ export default function HomePage() {
     setError("");
     try {
       const nextChildren = await parentRequest("/parent/children");
+      if (sequence !== requestSequence.current) return;
       const storedChildId = Taro.getStorageSync(ACTIVE_CHILD_KEY);
       const nextChild =
         nextChildren.find((item) => item.id === storedChildId) ||
@@ -58,7 +65,7 @@ export default function HomePage() {
         nextChild
           ? parentRequest(`/parent/children/${nextChild.id}/homework`)
           : Promise.resolve([]),
-        parentRequest("/parent/notices"),
+        loadNotices(),
         parentRequest("/parent/conversations"),
         nextChild
           ? parentRequest(`/parent/children/${nextChild.id}/pickup/today`)
@@ -91,8 +98,10 @@ export default function HomePage() {
             : "首页加载失败，请稍后重试。",
         );
     } finally {
-      if (sequence === requestSequence.current) setLoading(false);
-      loadingRef.current = false;
+      if (sequence === requestSequence.current) {
+        setLoading(false);
+        loadingRef.current = false;
+      }
     }
   }
 
@@ -131,13 +140,19 @@ export default function HomePage() {
       if (sequence === requestSequence.current)
         setError("切换孩子失败，请重试。");
     } finally {
-      if (sequence === requestSequence.current) setLoading(false);
-      loadingRef.current = false;
+      if (sequence === requestSequence.current) {
+        setLoading(false);
+        loadingRef.current = false;
+      }
     }
   }
 
   useDidShow(() => {
     load();
+  });
+  useDidHide(() => {
+    requestSequence.current++;
+    loadingRef.current = false;
   });
 
   const child =
@@ -145,11 +160,33 @@ export default function HomePage() {
   const pendingHomework = homework.filter((item) =>
     ["pending", "overdue"].includes(item.status),
   );
-  const pendingNotices = notices.filter((item) => !item.confirmedAt);
-  const unreadCount = conversations.reduce(
-    (sum, item) => sum + Number(item.unreadCount || 0),
-    0,
-  );
+  const {
+    unread,
+    pending,
+    unreadMessages: unreadCount,
+  } = communicationSummary(notices, conversations);
+  const noticeSummary = [
+    unread.length && `${unread.length}未读`,
+    pending.length && `${pending.length}待确认`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  function noticeReminder(title, receipts) {
+    if (!receipts.length) return null;
+    const { student, notice } = receipts[0];
+    const childName =
+      children.length > 1 && student
+        ? `${childDisplayName(children, student)} · `
+        : "";
+    return reminderRow(
+      title,
+      childName + (notice?.title || "老师发布了新通知"),
+      `${receipts.length} 条`,
+      "coral",
+      () => openCommunication("notices"),
+    );
+  }
 
   return h(
     View,
@@ -271,21 +308,15 @@ export default function HomePage() {
       quickItem("↗", "成长记录", `${records.length} 条最新动态`, "yellow", () =>
         Taro.switchTab({ url: "/pages/growth/index" }),
       ),
-      quickItem(
-        "◇",
-        "通知任务",
-        pendingNotices.length
-          ? `${pendingNotices.length} 项待确认`
-          : "暂无待确认",
-        "coral",
-        () => Taro.switchTab({ url: "/pages/messages/index" }),
+      quickItem("◇", "家长通知", noticeSummary || "查看全部通知", "coral", () =>
+        openCommunication("notices"),
       ),
       quickItem(
         "◌",
         "家校沟通",
         unreadCount ? `${unreadCount} 条未读消息` : "联系班级老师",
         "blue",
-        () => Taro.switchTab({ url: "/pages/messages/index" }),
+        () => openCommunication("conversations"),
       ),
     ),
     homeHeading("今日提醒", "重要事项不错过"),
@@ -303,28 +334,24 @@ export default function HomePage() {
         : reminderRow("今日作业", "当前没有待完成作业", "已完成", "green", () =>
             Taro.navigateTo({ url: "/pages/homework/index" }),
           ),
-      pendingNotices.length
+      noticeReminder("通知待确认", pending),
+      noticeReminder("未读通知", unread),
+      !noticeSummary
         ? reminderRow(
-            "通知待确认",
-            pendingNotices[0].notice?.title || "老师发布了新通知",
-            `${pendingNotices.length} 项`,
-            "coral",
-            () => Taro.switchTab({ url: "/pages/messages/index" }),
-          )
-        : reminderRow(
-            "通知任务",
-            "所有通知均已查看确认",
-            "已处理",
+            "家长通知",
+            notices.length ? "没有未读或待确认的通知" : "暂无通知",
+            "查看",
             "green",
-            () => Taro.switchTab({ url: "/pages/messages/index" }),
-          ),
+            () => openCommunication("notices"),
+          )
+        : null,
       unreadCount
         ? reminderRow(
             "老师有新回复",
             "点击进入家校沟通查看消息",
             `${unreadCount} 条`,
             "blue",
-            () => Taro.switchTab({ url: "/pages/messages/index" }),
+            () => openCommunication("conversations"),
           )
         : null,
     ),
@@ -380,22 +407,6 @@ export default function HomePage() {
           ),
     ),
   );
-}
-
-function syncCommunicationBadge(noticeItems, conversationItems) {
-  const pending = noticeItems.filter((item) => !item.confirmedAt).length;
-  const unread = conversationItems.reduce(
-    (total, item) => total + Number(item.unreadCount || 0),
-    0,
-  );
-  const total = pending + unread;
-  const task = total
-    ? Taro.setTabBarBadge({
-        index: 2,
-        text: total > 99 ? "99+" : String(total),
-      })
-    : Taro.removeTabBarBadge({ index: 2 });
-  Promise.resolve(task).catch(() => undefined);
 }
 
 function pickupStatusCard(pickup, onClick) {

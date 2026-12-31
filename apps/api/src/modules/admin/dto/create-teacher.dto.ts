@@ -10,7 +10,6 @@ import {
   IsString,
   Matches,
   MinLength,
-  ValidateIf,
 } from "class-validator";
 
 export class CreateTeacherDto {
@@ -46,12 +45,12 @@ export class CreateTeacherDto {
   @IsBoolean()
   assignTraining: boolean = true;
 
-  @ValidateIf((dto: CreateTeacherDto) => dto.assignTraining !== false)
+  @IsOptional()
   @IsString()
   @MinLength(1)
   campusId?: string;
 
-  @ValidateIf((dto: CreateTeacherDto) => dto.assignTraining !== false)
+  @IsOptional()
   @IsString()
   @MinLength(1)
   mentorId?: string;

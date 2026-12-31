@@ -120,31 +120,76 @@
 }
 
 .record-mode-switch {
-  gap: 12px;
+  gap: 24px;
+  padding: 0 8px;
   margin-bottom: 18px;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-}
-
-.record-mode-switch::-webkit-scrollbar {
-  display: none;
+  border-bottom: 1px solid #dedbd3;
 }
 
 .record-mode-tab {
-  flex-shrink: 0;
-  padding: 11px 20px;
-  color: #6e7974;
-  background: #ffffff;
-  border: 1px solid #e1ddd6;
-  border-radius: 999px;
-  font-size: 20px;
+  margin: 0;
+  padding: 12px 4px 16px;
+  border: 0;
+  border-bottom: 4px solid transparent;
+  border-radius: 0;
+  color: #606e68;
+  background: transparent;
+  font-size: 25px;
+  font-weight: 600;
+  line-height: 1.6;
+  &::after { border: 0; }
 }
 
 .record-mode-tab--active {
-  color: #ffffff;
-  background: #2f8064;
-  border-color: #2f8064;
+  color: #1d6951;
+  border-bottom-color: #2f8064;
+  font-weight: 800;
+}
+
+.archive-card {
+  overflow-wrap: anywhere;
+  .teaching-record__course { font-size: 27px; }
+  .teaching-record__meta { font-size: 21px; }
+  .teaching-record__badge { font-size: 20px; }
+  .archive-state--pending { color: #8d5313; background: #fff2da; }
+  .archive-state--untaught { color: #5b6761; background: #edf0ef; }
+  .teaching-record, .archive-detail {
+    margin-top: 22px;
+    padding-bottom: 0;
+    border-top: 1px solid #eeeae4;
+  }
+  .teaching-record__content { font-size: 24px; margin-top: 6px; }
+}
+
+.archive-label {
+  display: block;
+  margin-top: 22px;
+  font-size: 22px;
+  font-weight: 750;
+  color: #27634f;
+}
+
+.archive-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 24px;
+  button {
+    margin: 0;
+    padding: 0 18px;
+    color: #374b42;
+    background: #f5f6f4;
+    border-radius: 12px;
+    line-height: 64px;
+    font-size: 22px;
+    &::after { border: 0; }
+  }
+  .archive-restore {
+    margin-left: auto;
+    color: #1b674e;
+    background: #e6f3ed;
+    font-weight: 700;
+  }
 }
 
 .teaching-card {
@@ -235,6 +280,16 @@
 
 .teaching-primary-button::after {
   border: 0;
+}
+
+.teaching-primary-button.new-record-button {
+  margin: 0 0 18px;
+}
+
+.cancel-new-record {
+  margin-top: 14px;
+  color: #476258;
+  font-size: 23px;
 }
 
 .visibility-row {
@@ -591,3 +646,23 @@
   color: #966a23;
   font-size: 20px;
 }
+
+.teaching-tabs .teaching-tab {
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  padding: 15px 4px;
+  gap: 6px;
+}
+.teaching-tabs .teaching-tab__title { white-space: nowrap; }
+
+.student-list, .student-form { margin-top: 18px; }
+.student-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.student-form .form-input { height: 78px; }
+.student-form .teaching-primary-button, .student-form .visibility-row { margin-top: 0; }
+.student-list .homework-card > button { margin-top: 14px; }
+.student-list .homework-card, .student-list .growth-feedback-record { overflow-wrap: anywhere; }

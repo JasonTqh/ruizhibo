@@ -18,7 +18,21 @@ enum UserStatus {
   disabled
 }
 
+enum TeacherOnboardingStage {
+  training
+  qualified
+  on_duty
+  suspended
+  withdrawn
+}
+
+enum TrainingScope {
+  central
+  campus
+}
+
 enum TeacherEmploymentStatus {
+  prehire
   employed
   resigned
 }
@@ -249,28 +263,35 @@ enum TrainingNotificationType {
 }
 
 model User {
-  id               String                  @id @default(cuid())
-  role             UserRole
-  name             String
-  phone            String?
-  passwordHash     String?
-  wechatOpenid     String?
-  avatarUrl        String?
-  status           UserStatus              @default(active)
-  employmentStatus TeacherEmploymentStatus @default(employed)
-  teacherPosition  String?
-  teacherPositions String[] @default([])
-  phoneIssue       String?
-  createdAt        DateTime                @default(now())
-  updatedAt        DateTime                @updatedAt
+  id                  String                  @id @default(cuid())
+  role                UserRole
+  name                String
+  phone               String?
+  passwordHash        String?
+  wechatOpenid        String?
+  avatarUrl           String?
+  status              UserStatus              @default(active)
+  employmentStatus    TeacherEmploymentStatus @default(employed)
+  teacherPosition     String?
+  teacherPositions    String[]                @default([])
+  legacyTeacherAccess Boolean                 @default(false)
+  onboarding          TeacherOnboarding?
+  invitationsCreated  TeacherInvitation[]     @relation("InvitationCreator")
+  invitationUses      TeacherInvitationUse[]
+  placements          TeacherPlacement[]      @relation("PlacementTeacher")
+  placementsCreated   TeacherPlacement[]      @relation("PlacementCreator")
+  phoneIssue          String?
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
 
-  managedCampuses        Campus[] @relation("CampusSupervisors")
+  managedCampuses        Campus[]                   @relation("CampusSupervisors")
   teachingClasses        Class[]                    @relation("ClassTeacher")
   guardianships          StudentGuardian[]
   attendanceLogs         AttendanceEvent[]          @relation("AttendanceTeacher")
   workflowSessions       WorkflowSession[]
   workflowChecks         WorkflowStep[]             @relation("WorkflowStepTeacher")
   studentWorkflowSteps   StudentWorkflowStep[]      @relation("StudentWorkflowStepTeacher")
+  workflowFollowUps      StudentWorkflowFollowUp[]
   homeworkAssigned       HomeworkAssignment[]
   teachingRecords        TeachingRecord[]
   lessonPlans            LessonPlan[]
@@ -315,7 +336,9 @@ model Campus {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  supervisors          User[] @relation("CampusSupervisors")
+  teacherInvitations   TeacherInvitation[]
+  teacherPlacements    TeacherPlacement[]
+  supervisors          User[]                     @relation("CampusSupervisors")
   classes              Class[]
   researchActivities   ResearchActivity[]
   pickupRecords        PickupRecord[]
@@ -425,6 +448,7 @@ model AuthorizedPickupPerson {
 
 model PickupRecord {
   id                       String               @id @default(cuid())
+  checkoutOperationId      String?              @unique
   studentId                String
   campusId                 String
   classId                  String
@@ -545,10 +569,22 @@ model StudentWorkflowStep {
   workflowStep WorkflowStep @relation(fields: [workflowStepId], references: [id], onDelete: Restrict)
   student      Student      @relation(fields: [studentId], references: [id], onDelete: Restrict)
   teacher      User?        @relation("StudentWorkflowStepTeacher", fields: [teacherId], references: [id], onDelete: SetNull)
+  followUp     StudentWorkflowFollowUp?
 
   @@unique([workflowStepId, studentId])
   @@index([studentId, status])
   @@index([status])
+}
+
+model StudentWorkflowFollowUp {
+  studentStepId String   @id
+  teacherId     String?
+  teacherName   String
+  result        String
+  createdAt     DateTime @default(now())
+
+  studentStep StudentWorkflowStep @relation(fields: [studentStepId], references: [id], onDelete: Restrict)
+  teacher     User?               @relation(fields: [teacherId], references: [id], onDelete: SetNull)
 }
 
 model StudentCareRecord {
@@ -618,6 +654,7 @@ model HomeworkSubmission {
   homeworkId  String
   studentId   String
   status      HomeworkStatus @default(pending)
+  revision    Int            @default(0)
   content     String?
   fileUrls    String[]       @default([])
   submittedAt DateTime?
@@ -632,6 +669,7 @@ model HomeworkSubmission {
 
 model TeachingRecord {
   id        String   @id @default(cuid())
+  lessonPlanId String? @unique
   teacherId String
   classId   String
   date      DateTime
@@ -642,6 +680,7 @@ model TeachingRecord {
 
   teacher User  @relation(fields: [teacherId], references: [id])
   class   Class @relation(fields: [classId], references: [id])
+  lessonPlan LessonPlan? @relation(fields: [lessonPlanId], references: [id], onDelete: SetNull)
 }
 
 model LessonPlan {
@@ -655,6 +694,8 @@ model LessonPlan {
   content         String
   status          LessonPlanStatus @default(draft)
   publishedAt     DateTime?
+  taughtAt        DateTime?
+  teachingRecord  TeachingRecord?
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
@@ -677,6 +718,7 @@ model ResearchActivity {
   endAt       DateTime
   location    String
   status      ResearchActivityStatus @default(draft)
+  attendanceTakenAt DateTime?
   createdAt   DateTime               @default(now())
   updatedAt   DateTime               @updatedAt
 
@@ -748,16 +790,17 @@ model Message {
 }
 
 model Notice {
-  id                  String     @id @default(cuid())
-  classId             String
-  teacherId           String
-  kind                NoticeKind
-  title               String
-  content             String
-  dueAt               DateTime?
-  unboundStudentCount Int        @default(0)
-  createdAt           DateTime   @default(now())
-  updatedAt           DateTime   @updatedAt
+  id                   String     @id @default(cuid())
+  classId              String
+  teacherId            String
+  kind                 NoticeKind
+  requiresConfirmation Boolean    @default(false)
+  title                String
+  content              String
+  dueAt                DateTime?
+  unboundStudentCount  Int        @default(0)
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
 
   class    Class           @relation(fields: [classId], references: [id])
   teacher  User            @relation("NoticeTeacher", fields: [teacherId], references: [id])
@@ -961,7 +1004,7 @@ model TrainingCourseSnapshot {
   createdAt         DateTime               @default(now())
 
   originalCourse   TrainingCourse?           @relation(fields: [originalCourseId], references: [id], onDelete: SetNull)
-  attempts         TrainingCourseAttempt[] @relation("TrainingAttemptSnapshot")
+  attempts         TrainingCourseAttempt[]   @relation("TrainingAttemptSnapshot")
   assignmentCourse TrainingAssignmentCourse?
 
   @@index([originalCourseId, createdAt])
@@ -990,7 +1033,8 @@ model TrainingPermissionGrant {
 model TrainingAssignment {
   id                  String                    @id @default(cuid())
   teacherId           String
-  campusId            String
+  campusId            String?
+  scope               TrainingScope             @default(campus)
   mentorId            String?
   planId              String?
   type                TrainingAssignmentType    @default(onboarding)
@@ -1012,7 +1056,7 @@ model TrainingAssignment {
   updatedAt           DateTime                  @updatedAt
 
   teacher               User                       @relation("TrainingAssignmentTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
-  campus                Campus                     @relation(fields: [campusId], references: [id], onDelete: Restrict)
+  campus                Campus?                    @relation(fields: [campusId], references: [id], onDelete: Restrict)
   mentor                User?                      @relation("TrainingAssignmentMentor", fields: [mentorId], references: [id], onDelete: SetNull)
   plan                  TrainingPlanTemplate?      @relation(fields: [planId], references: [id], onDelete: Restrict)
   assignedBy            User?                      @relation("TrainingAssignmentCreatedBy", fields: [assignedById], references: [id], onDelete: SetNull)
@@ -1023,6 +1067,7 @@ model TrainingAssignment {
   feedback              TrainingFeedback?
   notifications         TrainingNotification[]
   auditRecords          TrainingAuditRecord[]
+  qualifiedOnboardings  TeacherOnboarding[]
 
   @@unique([teacherId, roundNumber])
   @@index([campusId, status, dueAt])
@@ -1060,19 +1105,19 @@ model TrainingAssignmentCourse {
 }
 
 model TrainingCourseAttempt {
-  id                  String                @id @default(cuid())
+  id                  String                  @id @default(cuid())
   snapshotId          String?
   snapshot            TrainingCourseSnapshot? @relation("TrainingAttemptSnapshot", fields: [snapshotId], references: [id], onDelete: Restrict)
   assignmentCourseId  String
   attemptNumber       Int
-  status              TrainingAttemptStatus @default(available)
-  accumulatedSeconds  Int                   @default(0)
+  status              TrainingAttemptStatus   @default(available)
+  accumulatedSeconds  Int                     @default(0)
   startedAt           DateTime?
   learningCompletedAt DateTime?
   completedAt         DateTime?
   lastActivityAt      DateTime?
-  createdAt           DateTime              @default(now())
-  updatedAt           DateTime              @updatedAt
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
 
   assignmentCourse TrainingAssignmentCourse  @relation(fields: [assignmentCourseId], references: [id], onDelete: Restrict)
   chapterProgress  TrainingChapterProgress[]
@@ -1081,8 +1126,8 @@ model TrainingCourseAttempt {
   practicalChecks  TrainingPracticalCheck[]
   safetyRecords    TrainingSafetyRecord[]
 
-  @@index([snapshotId])
   @@unique([assignmentCourseId, attemptNumber])
+  @@index([snapshotId])
   @@index([status, lastActivityAt])
 }
 
@@ -1154,15 +1199,16 @@ model TrainingPracticalCheck {
 model TrainingSafetyCredential {
   id             String               @id @default(cuid())
   teacherId      String               @unique
-  campusId       String
+  campusId       String?
+  scope          TrainingScope        @default(campus)
   status         TrainingSafetyStatus @default(not_obtained)
   latestRecordId String?
   validFrom      DateTime?
   validUntil     DateTime?
   updatedAt      DateTime             @updatedAt
 
-  teacher User   @relation("TrainingSafetyTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
-  campus  Campus @relation(fields: [campusId], references: [id], onDelete: Restrict)
+  teacher User    @relation("TrainingSafetyTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
+  campus  Campus? @relation(fields: [campusId], references: [id], onDelete: Restrict)
 
   @@index([campusId, status, validUntil])
 }
@@ -1170,7 +1216,8 @@ model TrainingSafetyCredential {
 model TrainingSafetyRecord {
   id              String               @id @default(cuid())
   teacherId       String
-  campusId        String
+  campusId        String?
+  scope           TrainingScope        @default(campus)
   assignmentId    String
   courseAttemptId String
   actorId         String?
@@ -1183,7 +1230,7 @@ model TrainingSafetyRecord {
   createdAt       DateTime             @default(now())
 
   teacher       User                  @relation("TrainingSafetyRecordTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
-  campus        Campus                @relation(fields: [campusId], references: [id], onDelete: Restrict)
+  campus        Campus?               @relation(fields: [campusId], references: [id], onDelete: Restrict)
   assignment    TrainingAssignment    @relation(fields: [assignmentId], references: [id], onDelete: Restrict)
   courseAttempt TrainingCourseAttempt @relation(fields: [courseAttemptId], references: [id], onDelete: Restrict)
   actor         User?                 @relation("TrainingSafetyActor", fields: [actorId], references: [id], onDelete: SetNull)
@@ -1257,4 +1304,61 @@ model TrainingAuditRecord {
   @@index([campusId, createdAt])
   @@index([assignmentId, createdAt])
   @@index([action, createdAt])
+}
+
+model TeacherInvitation {
+  id             String                 @id @default(cuid())
+  tokenDigest    String                 @unique
+  sourceCampusId String?
+  createdById    String
+  expiresAt      DateTime
+  maxUses        Int
+  usedCount      Int                    @default(0)
+  revokedAt      DateTime?
+  createdAt      DateTime               @default(now())
+  sourceCampus   Campus?                @relation(fields: [sourceCampusId], references: [id], onDelete: Restrict)
+  createdBy      User                   @relation("InvitationCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  uses           TeacherInvitationUse[]
+}
+
+model TeacherInvitationUse {
+  id           String            @id @default(cuid())
+  invitationId String
+  teacherId    String            @unique
+  createdAt    DateTime          @default(now())
+  invitation   TeacherInvitation @relation(fields: [invitationId], references: [id], onDelete: Restrict)
+  teacher      User              @relation(fields: [teacherId], references: [id], onDelete: Restrict)
+
+  @@unique([invitationId, teacherId])
+}
+
+model TeacherOnboarding {
+  teacherId             String                 @id
+  stage                 TeacherOnboardingStage @default(training)
+  source                String
+  qualifiedAssignmentId String?
+  qualifiedAt           DateTime?
+  onDutyAt              DateTime?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+  teacher               User                   @relation(fields: [teacherId], references: [id], onDelete: Restrict)
+  qualifiedAssignment   TrainingAssignment?    @relation(fields: [qualifiedAssignmentId], references: [id], onDelete: Restrict)
+
+  @@index([stage, createdAt])
+}
+
+model TeacherPlacement {
+  id          String    @id @default(cuid())
+  teacherId   String
+  campusId    String
+  position    String
+  classIds    String[]  @default([])
+  createdById String
+  startedAt   DateTime  @default(now())
+  endedAt     DateTime?
+  teacher     User      @relation("PlacementTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
+  campus      Campus    @relation(fields: [campusId], references: [id], onDelete: Restrict)
+  createdBy   User      @relation("PlacementCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([campusId, endedAt])
 }

@@ -1,5 +1,5 @@
 // @ts-nocheck
-import React, { useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Button,
   Input,
@@ -12,9 +12,10 @@ import Taro, { useDidShow } from "@tarojs/taro";
 import { teacherRequest } from "../../api";
 import LessonPage from "../lesson/index";
 import SupervisionPanel from "./supervision";
+import { GrowthPanel, HomeworkPanel } from "./student-work";
 import {
-  lessonTag,
-  pendingLessons,
+  chinaDay,
+  lessonQueues,
   recordFromLesson,
   visibleTags,
 } from "../../teaching-workflow";
@@ -27,12 +28,17 @@ export default function TeachingPage() {
   const [supervision, setSupervision] = useState(null);
   const [supervisionRefresh, setSupervisionRefresh] = useState(0);
   const [activeTab, setActiveTab] = useState("records");
+  const [showArchive, setShowArchive] = useState(false);
+  const [archiveDetail, setArchiveDetail] = useState(null);
   const [classes, setClasses] = useState([]);
   const [teachingRecords, setTeachingRecords] = useState([]);
   const [lessonPlans, setLessonPlans] = useState([]);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [drafts, setDrafts] = useState({});
   const [sourcePlan, setSourcePlan] = useState(null);
   const [formVisible, setFormVisible] = useState(false);
   const saveLock = useRef(false);
+  const loadVersion = useRef(0);
   const [teachingForm, setTeachingForm] = useState({
     classId: "",
     date: todayValue(),
@@ -45,6 +51,7 @@ export default function TeachingPage() {
   const [error, setError] = useState("");
 
   async function load(showLoading = true) {
+    const version = ++loadVersion.current;
     if (showLoading) setLoading(true);
     setError("");
     try {
@@ -55,21 +62,36 @@ export default function TeachingPage() {
           teacherRequest("/teacher/lesson-plans?scope=all"),
           teacherRequest("/teacher/supervision/context"),
         ]);
+      if (version !== loadVersion.current) return;
       const defaultClassId = teachingForm.classId || nextClasses[0]?.id || "";
       setSupervision(nextSupervision);
       setClasses(nextClasses);
       setTeachingRecords(nextRecords);
       setLessonPlans(nextPlans);
+      setSourcePlan((current) => {
+        if (!current) return current;
+        // Archiving then restoring a locked lesson changes its version, but keeps
+        // the confirmed lesson and the teacher's unsaved reflection intact.
+        const restored = nextPlans.find((plan) =>
+          plan.id === current.id && plan.status === "published" &&
+          plan.taughtAt === current.taughtAt && plan.classId === current.classId &&
+          plan.theme === current.theme && plan.lessonDate === current.lessonDate &&
+          plan.objectives === current.objectives && plan.content === current.content,
+        );
+        return restored || current;
+      });
       setTeachingForm((current) => ({
         ...current,
         classId: current.classId || defaultClassId,
       }));
+      return { plans: nextPlans, records: nextRecords };
     } catch (loadError) {
+      if (version !== loadVersion.current) return;
       setError(
         errorMessage(loadError, "教学中心加载失败，请确认 API 已启动。"),
       );
     } finally {
-      if (showLoading) setLoading(false);
+      if (version === loadVersion.current) setLoading(false);
     }
   }
 
@@ -89,33 +111,17 @@ export default function TeachingPage() {
     setSavingRecord(true);
     setError("");
     try {
-      if (sourcePlan) {
-        const currentRecords = await teacherRequest(
-          "/teacher/teaching-records",
-        );
-        if (
-          currentRecords.some((record) =>
-            record.tags?.includes(lessonTag(sourcePlan.id)),
-          )
-        ) {
-          Taro.showToast({ title: "该教案已补齐，请刷新查看", icon: "none" });
-          await load(false);
-          return;
-        }
-      }
-      await teacherRequest("/teacher/teaching-records", {
+      const saved = await teacherRequest("/teacher/teaching-records", {
         method: "POST",
         data: {
           classId: teachingForm.classId,
-          date: new Date(`${teachingForm.date}T12:00:00`).toISOString(),
+          date: new Date(`${teachingForm.date}T12:00:00+08:00`).toISOString(),
           course,
           content: sourcePlan
             ? `【备课目标】\n${sourcePlan.objectives}\n\n【备课内容】\n${sourcePlan.content}\n\n【课后教学记录】\n${content}`
             : content,
-          tags: [
-            ...splitTags(teachingForm.tags),
-            ...(sourcePlan ? [lessonTag(sourcePlan.id)] : []),
-          ],
+          tags: visibleTags(splitTags(teachingForm.tags)),
+          ...(sourcePlan ? { lessonPlanId: sourcePlan.id, planUpdatedAt: sourcePlan.updatedAt } : {}),
         },
       });
       setTeachingForm((current) => ({
@@ -127,7 +133,7 @@ export default function TeachingPage() {
       setSourcePlan(null);
       setFormVisible(false);
       await load(false);
-      Taro.showToast({ title: "教学记录已保存", icon: "success" });
+      Taro.showToast({ title: saved.alreadySaved ? "已找回原记录，未重复保存" : "教学记录已保存", icon: "success" });
     } catch (saveError) {
       setError(errorMessage(saveError, "教学记录保存失败，请重试。"));
     } finally {
@@ -136,26 +142,113 @@ export default function TeachingPage() {
     }
   }
 
-  function completeLesson(plan) {
-    if (saveLock.current) return;
-    if (sourcePlan?.id === plan.id) {
-      Taro.pageScrollTo({ scrollTop: 0, duration: 160 });
-      return;
+  async function confirmLesson(plan) {
+    if (saveLock.current || chinaDay(plan.lessonDate) > chinaDay()) return;
+    saveLock.current = true;
+    setSavingRecord(true);
+    setError("");
+    try {
+      const result = await Taro.showModal({
+        title: "确认已授课？",
+        content: `${plan.class?.name} · ${plan.theme}。确认后教案将锁定，并移到待补齐列表。`,
+        confirmText: "已授课",
+      });
+      if (!result.confirm) return;
+      await teacherRequest(`/teacher/lesson-plans/${plan.id}/taught`, {
+        method: "PATCH", data: { planUpdatedAt: plan.updatedAt },
+      });
+      setRefreshKey(key => key + 1);
+      await load(false);
+      Taro.showToast({ title: "已移至待补齐", icon: "success" });
+    } catch (e) {
+      setError(errorMessage(e, "请刷新核对授课状态"));
+    } finally {
+      saveLock.current = false;
+      setSavingRecord(false);
     }
-    if (teachingForm.content.trim()) {
-      Taro.showToast({ title: "请先保存或取消当前课后记录", icon: "none" });
-      return;
-    }
+  }
+
+  function openReflection(plan) {
+    setShowArchive(false);
     setSourcePlan(plan);
-    setFormVisible(true);
-    setTeachingForm(recordFromLesson(plan));
+    if (sourcePlan?.id !== plan.id) {
+      setFormVisible(true);
+      setTeachingForm(recordFromLesson(plan));
+    }
     Taro.pageScrollTo({ scrollTop: 0, duration: 160 });
+  }
+
+  function canOpenReflection(plan) {
+    if (!formVisible || sourcePlan?.id === plan.id) return true;
+    if (!sourcePlan && !teachingForm.course && !teachingForm.content && !teachingForm.tags) return true;
+    Taro.showToast({ title: "请先保存或取消正在填写的记录", icon: "none" });
+    return false;
+  }
+
+  function completeLesson(plan) {
+    if (!saveLock.current && canOpenReflection(plan)) openReflection(plan);
+  }
+
+  async function restoreLesson({ plan, record }) {
+    if (loading || saveLock.current) return;
+    const needsRecord = plan.taughtAt && !record;
+    if (needsRecord && !canOpenReflection(plan)) return;
+    const status = plan.taughtAt || record ? "published" : "draft";
+    const hint = record ? "原教学记录会保留。" : needsRecord
+      ? "保留已授课状态，接下来填写课后记录。"
+      : "恢复后可在「备课计划 → 草稿」继续编辑。";
+    saveLock.current = true;
+    setSavingRecord(true);
+    setError("");
+    try {
+      const result = await Taro.showModal({
+        title: "恢复这份教案？",
+        content: `${plan.class?.name || "班级"} · ${plan.theme}\n${hint}`,
+        confirmText: "恢复",
+      });
+      if (!result.confirm) return;
+      // A different device may have restored or edited this plan in the meantime.
+      const plans = await teacherRequest("/teacher/lesson-plans?scope=all");
+      const latest = plans.find((item) => item.id === plan.id);
+      if (latest?.status !== "archived" || latest.updatedAt !== plan.updatedAt) {
+        await load();
+        Taro.showToast({ title: "教案已变化，请核对最新状态", icon: "none" });
+        return;
+      }
+      await teacherRequest(`/teacher/lesson-plans/${plan.id}/status`, {
+        method: "PATCH", data: { status },
+      });
+      setArchiveDetail(null);
+      setRefreshKey(key => key + 1);
+      const fresh = await load();
+      if (!fresh) {
+        if (needsRecord) setShowArchive(false);
+        Taro.showToast({ title: "教案已恢复，请刷新列表", icon: "none" });
+        return;
+      }
+      // Only open a new form if the restored version is still awaiting a record.
+      if (needsRecord) {
+        const { pending } = lessonQueues(fresh.plans, fresh.records);
+        const restored = pending.find((item) => item.id === plan.id);
+        if (restored) return openReflection(restored);
+      }
+      const hasRecord = fresh.records.some((item) => item.lessonPlanId === plan.id);
+      Taro.showToast({
+        title: hasRecord ? "已恢复，原记录已保留" : status === "draft" ? "已恢复到草稿箱" : "请核对最新授课状态",
+        icon: "none",
+      });
+    } catch (e) {
+      setError(errorMessage(e, "恢复失败，请刷新后重试。"));
+    } finally {
+      saveLock.current = false;
+      setSavingRecord(false);
+    }
   }
 
   function selectTab(tab) {
     if (saveLock.current) return;
     setActiveTab(tab);
-    if (tab === "records") load(false);
+    if (tab === "records") load();
   }
 
   useDidShow(() => {
@@ -189,7 +282,11 @@ export default function TeachingPage() {
     : null;
   const showCampus = viewScope === "campus" && supervision?.isSupervisor;
 
-  const pendingPlans = pendingLessons(lessonPlans, teachingRecords);
+  const today = chinaDay();
+  const { waiting: waitingPlans, pending: pendingPlans, archived } = useMemo(
+    () => lessonQueues(lessonPlans, teachingRecords, today),
+    [lessonPlans, teachingRecords, today],
+  );
 
   return h(
     View,
@@ -205,7 +302,11 @@ export default function TeachingPage() {
       ),
       h(
         View,
-        { className: "teaching-refresh", onClick: () => load() },
+        { className: "teaching-refresh", onClick: () => {
+          if (saveLock.current) return;
+          setRefreshKey(k => k + 1);
+          load();
+        } },
         h(Text, null, loading ? "加载中" : "↻ 刷新"),
       ),
     ),
@@ -242,10 +343,29 @@ export default function TeachingPage() {
           activeTab,
           selectTab,
         ),
+        topTab("homework", "作业", "发布与批改", activeTab, selectTab),
+        topTab("growth", "成长", "观察与反馈", activeTab, selectTab),
       ),
+      activeTab === "homework" && !showCampus ? h(HomeworkPanel, { classes, refreshKey, drafts, setDrafts }) : null,
+      activeTab === "growth" && !showCampus ? h(GrowthPanel, { classes, refreshKey }) : null,
       activeTab === "records"
+        ? h(View, { className: "record-mode-switch" },
+            ...[[false, "教学记录", teachingRecords.length], [true, "已归档教案", archived.length]].map(([archive, label, count]) =>
+              h(Button, {
+                key: label,
+                className: "record-mode-tab" + (showArchive === archive ? " record-mode-tab--active" : ""),
+                disabled: savingRecord,
+                onClick: () => setShowArchive(archive),
+              }, loading ? label : `${label}  ${count}`),
+            ),
+          )
+        : null,
+      activeTab === "records" && showArchive
+        ? renderArchive(archived, archiveDetail, setArchiveDetail, restoreLesson, loading, savingRecord)
+        : null,
+      activeTab === "records" && !showArchive
         ? renderRecordCenter({
-            pendingPlans,
+            pendingPlans, waitingPlans, confirmLesson,
             sourcePlan,
             formVisible,
             openForm: () => setFormVisible(true),
@@ -272,15 +392,60 @@ export default function TeachingPage() {
       h(
         View,
         { style: { display: activeTab === "lesson" ? "block" : "none" } },
-        h(LessonPage, { embedded: true }),
+        h(LessonPage, { embedded: true, refreshKey }),
       ),
     ),
   );
 }
 
+function renderArchive(archived, detail, setDetail, restore, loading, saving) {
+  if (loading || !archived.length) {
+    return h(View, { className: "teaching-card" },
+      h(Text, { className: "teaching-empty" },
+        loading ? "正在同步教案…" : "暂无归档教案。在备课计划中归档后，可在这里找回。"),
+    );
+  }
+  return h(View, { className: "archive-list" },
+    ...archived.map(({ plan, record }) => {
+      const open = detail?.id === plan.id ? detail.section : "";
+      const toggle = (section) =>
+        setDetail(section === open ? null : { id: plan.id, section });
+      const state = record ? "done" : plan.taughtAt ? "pending" : "untaught";
+      return h(View, { key: plan.id, className: "teaching-card archive-card" },
+        h(View, { className: "teaching-record__heading" },
+          h(View, { className: "teaching-record__heading-main" },
+            h(Text, { className: "teaching-record__course" }, plan.theme),
+            h(Text, { className: "teaching-record__meta" },
+              `${plan.class?.name || "班级"} · ${chinaDay(plan.lessonDate)} · ${plan.durationMinutes} 分钟`),
+          ),
+          h(Text, { className: `teaching-record__badge archive-state--${state}` },
+            record ? "已补记" : plan.taughtAt ? "已授课 · 未补记" : "未授课"),
+        ),
+        h(View, { className: "archive-actions" },
+          h(Button, { size: "mini", onClick: () => toggle("plan") },
+            open === "plan" ? "收起教案" : "查看教案"),
+          record && h(Button, { size: "mini", onClick: () => toggle("record") },
+            open === "record" ? "收起记录" : "查看记录"),
+          h(Button, {
+            className: "archive-restore", size: "mini", disabled: saving,
+            onClick: () => restore({ plan, record }),
+          }, record ? "恢复为已发布" : plan.taughtAt ? "恢复并补记" : "恢复为草稿"),
+        ),
+        open === "plan" && h(View, { className: "archive-detail" },
+          h(Text, { className: "archive-label" }, "教学目标"),
+          h(Text, { className: "teaching-record__content" }, plan.objectives),
+          h(Text, { className: "archive-label" }, "教学内容与步骤"),
+          h(Text, { className: "teaching-record__content" }, plan.content),
+        ),
+        open === "record" && record && renderTeachingRecord(record),
+      );
+    }),
+  );
+}
+
 function renderRecordCenter(props) {
   const {
-    pendingPlans,
+    pendingPlans, waitingPlans, confirmLesson,
     sourcePlan,
     formVisible,
     openForm,
@@ -295,6 +460,7 @@ function renderRecordCenter(props) {
     loading,
   } = props;
   const teachingClassIndex = selectedIndex(classes, teachingForm.classId);
+  const sourceUnavailable = sourcePlan && !pendingPlans.some((plan) => plan.id === sourcePlan.id);
 
   return h(
     React.Fragment,
@@ -302,7 +468,7 @@ function renderRecordCenter(props) {
     !formVisible
       ? h(
           Button,
-          { className: "teaching-primary-button", onClick: openForm },
+          { className: "teaching-primary-button new-record-button", onClick: openForm },
           "+ 新建教学记录",
         )
       : null,
@@ -363,6 +529,7 @@ function renderRecordCenter(props) {
               Picker,
               {
                 mode: "date",
+                end: chinaDay(),
                 value: teachingForm.date,
                 onChange: (event) =>
                   setTeachingForm((current) => ({
@@ -400,26 +567,31 @@ function renderRecordCenter(props) {
             (value) =>
               setTeachingForm((current) => ({ ...current, tags: value })),
           ),
+          !loading && sourceUnavailable && h(Text, { className: "pending-lesson__status" },
+            "教案已移出待补齐。请核对历史记录，或在「已归档教案」中恢复后继续填写。"),
           h(
             Button,
             {
               className: "teaching-primary-button",
               loading: savingRecord,
-              disabled: loading || savingRecord || classes.length === 0,
+              disabled: loading || savingRecord || !!sourceUnavailable || classes.length === 0,
               onClick: saveTeachingRecord,
             },
             savingRecord
               ? "保存中…"
               : sourcePlan
-                ? "确认授课结束并保存"
+                ? "保存课后记录"
                 : "保存教学记录",
           ),
+          !sourcePlan && h(Button, {
+            className: "cancel-new-record", disabled: savingRecord, onClick: cancelLesson,
+          }, "取消新建"),
         )
       : null,
     h(
       View,
       { className: "teaching-card" },
-      cardHeading("待课后补齐", "已发布教案自动同步，授课后补充实际情况"),
+      cardHeading("待补齐", "已确认授课，请补充实际课堂情况"),
       loading
         ? h(Text, { className: "teaching-empty" }, "正在同步教案…")
         : pendingPlans.length
@@ -436,7 +608,7 @@ function renderRecordCenter(props) {
                 h(
                   Text,
                   { className: "pending-lesson__status" },
-                  "待授课 / 待补齐",
+                  "已授课 · 待补齐",
                 ),
                 h(
                   Button,
@@ -453,8 +625,24 @@ function renderRecordCenter(props) {
           : h(
               Text,
               { className: "teaching-empty" },
-              "暂无待补齐记录，发布备课计划后会自动显示在这里",
+              "暂无待补齐记录，确认授课后会显示在这里",
             ),
+    ),
+    h(
+      View,
+      { className: "teaching-card" },
+      cardHeading("待授课", "请在实际授课后确认"),
+      loading ? h(Text, { className: "teaching-empty" }, "正在加载…")
+        : !waitingPlans.length ? h(Text, { className: "teaching-empty" }, "暂无待授课教案")
+        : waitingPlans.map(plan =>
+            h(View, { className: "pending-lesson", key: plan.id },
+              h(Text, { className: "teaching-record__course" }, plan.theme),
+              h(Text, { className: "teaching-record__meta" }, `${plan.class?.name || "班级"} · ${chinaDay(plan.lessonDate)} · ${plan.durationMinutes} 分钟`),
+              chinaDay(plan.lessonDate) > chinaDay()
+                ? h(Text, { className: "pending-lesson__status" }, "授课日期未到")
+                : h(Button, { className: "teaching-primary-button", size:"mini", disabled: savingRecord, onClick: () => confirmLesson(plan) }, "确认已授课"),
+            ),
+          ),
     ),
     h(
       View,
@@ -570,8 +758,9 @@ function renderTeachingRecord(record) {
           `${record.class.name} · ${formatDay(record.date)}`,
         ),
       ),
-      h(Text, { className: "teaching-record__badge" }, "已完成"),
+      h(Text, { className: "teaching-record__badge" }, record.lessonPlanId ? "已补齐" : "已完成"),
     ),
+    record.lessonPlanId ? h(Text, { className: "teaching-record__meta" }, `教案编号 ${record.lessonPlanId} · 记录编号 ${record.id}`) : null,
     h(Text, { className: "teaching-record__content" }, record.content),
     visibleTags(record.tags).length
       ? h(

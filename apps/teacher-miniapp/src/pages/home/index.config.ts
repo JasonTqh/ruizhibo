@@ -1,3 +1,3 @@
 export default definePageConfig({
-  navigationBarTitleText: "工作台",
+  navigationBarTitleText: "锐之博托管企业端",
 });

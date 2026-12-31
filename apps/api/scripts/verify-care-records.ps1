@@ -163,6 +163,12 @@ try {
   $fixtureOutput = & pnpm exec tsx "$PSScriptRoot/care-verification-fixture.ts" create-absence $students.absent.id $teacherA.Body.data.id 2>&1
   if ($LASTEXITCODE -ne 0) { throw "Could not create care absence fixture: $fixtureOutput" }
 
+  foreach ($label in @("batch-a", "batch-b", "exception-meal", "batch-new")) {
+    Invoke-Api -Method "POST" -Path "/teacher/pickup/students/$($students[$label].id)/arrived" -Token $teacherAToken -Body @{
+      arrivalMethod = "self_arrived"
+    } -ExpectedStatus 201 | Out-Null
+  }
+
   $growthBefore = Invoke-Api -Method "GET" -Path "/admin/business/growth-records?classId=$($classA.Body.data.id)&pageSize=50" -Token $adminToken
   $pickupBefore = Invoke-Api -Method "GET" -Path "/admin/business/pickup-records?classId=$($classA.Body.data.id)&pageSize=50" -Token $adminToken
   $workflowBefore = Invoke-Api -Method "GET" -Path "/admin/business/workflows?classId=$($classA.Body.data.id)&pageSize=50" -Token $adminToken
@@ -194,6 +200,12 @@ try {
   Assert-True ($updatedMeal.Body.data.value -eq "little") "Case 7 did not update the meal value"
 
   Write-Step "Cases 8-10: atomic batch meal and exception preservation"
+  Invoke-Api -Method "POST" -Path "/teacher/care/meal/batch" -Token $teacherAToken -Body @{
+    classId = $classA.Body.data.id
+    slot = "dinner"
+    value = "normal"
+    studentIds = @($students.'batch-a'.id, $students.atomic.id)
+  } -ExpectedStatus 409 | Out-Null
   $batch = Invoke-Api -Method "POST" -Path "/teacher/care/meal/batch" -Token $teacherAToken -Body @{
     classId = $classA.Body.data.id
     slot = "dinner"

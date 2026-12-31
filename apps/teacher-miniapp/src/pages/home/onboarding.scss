@@ -1,0 +1,29 @@
+.onboarding-home .onboarding-academy {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 12px 0 12px 12px;
+  color: #246a52;
+  background: transparent;
+  font-size: 23px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.onboarding-academy::after {
+  border: 0;
+}
+.onboarding-pending {
+  margin-top: 20px;
+  padding: 20px;
+  color: #7d4919;
+  background: #fff3dc;
+  border-radius: 14px;
+  font-size: 21px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.onboarding-pending__title {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 24px;
+  font-weight: 700;
+}

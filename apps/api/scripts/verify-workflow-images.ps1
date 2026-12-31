@@ -18,12 +18,20 @@ if (-not $PSBoundParameters.ContainsKey("AdminPhone") -and $env:VERIFY_ADMIN_PHO
 $teacherId = $null
 $otherTeacherId = $null
 $classId = $null
+$studentId = $null
 $adminToken = ""
 
 function Remove-VerificationData {
   if (-not $adminToken) { return }
 
-  if ($classId) {
+  if ($studentId) {
+    # Workflow history must be preserved, just as in verify-student-workflow.
+    try {
+      Invoke-Api -Method "PATCH" -Path "/admin/students/$studentId" -Token $adminToken -Body @{ status = "inactive" } | Out-Null
+    } catch {
+      Write-Warning "Could not deactivate workflow verification student: $($_.Exception.Message)"
+    }
+  } elseif ($classId) {
     try {
       Invoke-Api -Method "DELETE" -Path "/admin/classes/$classId`?force=true" -Token $adminToken | Out-Null
     } catch {
@@ -37,7 +45,9 @@ function Remove-VerificationData {
       Invoke-Api -Method "PATCH" -Path "/admin/teachers/$id" -Token $adminToken -Body @{
         status = "disabled"
       } | Out-Null
-      Invoke-Api -Method "DELETE" -Path "/admin/teachers/$id`?force=true" -Token $adminToken | Out-Null
+      if (-not $studentId -or $id -ne $teacherId) {
+        Invoke-Api -Method "DELETE" -Path "/admin/teachers/$id`?force=true" -Token $adminToken | Out-Null
+      }
     } catch {
       Write-Warning "Could not remove workflow verification teacher $id`: $($_.Exception.Message)"
     }
@@ -80,6 +90,10 @@ try {
     teacherId = $teacherId
   } -ExpectedStatus 201
   $classId = $class.Body.data.id
+  $studentId = (Invoke-Api -Method "POST" -Path "/admin/students" -Token $adminToken -Body @{
+    classId = $classId
+    name = "verify-workflow-image-$suffix"
+  } -ExpectedStatus 201).Body.data.id
 
   $teacherLogin = Invoke-Api -Method "POST" -Path "/auth/dev-login" -Body @{
     role = "teacher"
@@ -92,6 +106,9 @@ try {
   } -ExpectedStatus 201
   $otherTeacherToken = $otherTeacherLogin.Body.data.token
 
+  Invoke-Api -Method "POST" -Path "/teacher/pickup/students/$studentId/arrived" -Token $teacherToken -Body @{
+    arrivalMethod = "self_arrived"
+  } -ExpectedStatus 201 | Out-Null
   $workflow = Invoke-Api -Method "GET" -Path "/teacher/workflow/today" -Token $teacherToken
   $session = @($workflow.Body.data | Where-Object { $_.class.id -eq $classId }) | Select-Object -First 1
   Assert-True ($null -ne $session) "Isolated workflow session was not created"

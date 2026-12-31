@@ -10,6 +10,21 @@ import {
 } from "class-validator";
 
 export class LeaveStudentDto {
+  // The three fields travel together. Older clients omit all three.
+  @IsOptional()
+  @Matches(/^[a-zA-Z0-9_-]{16,80}$/)
+  operationId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(100)
+  classId?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  date?: string;
+
   @IsOptional()
   @IsEnum(PickupHandoffStatus)
   status: PickupHandoffStatus = PickupHandoffStatus.normal;

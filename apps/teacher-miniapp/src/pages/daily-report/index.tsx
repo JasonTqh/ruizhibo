@@ -1,9 +1,15 @@
 // @ts-nocheck
 import React, { useRef, useState } from "react";
-import { Image, Picker, Text, Textarea, View } from "@tarojs/components";
-import Taro, { useDidShow, usePullDownRefresh } from "@tarojs/taro";
+import { Image, Picker, Text, View } from "@tarojs/components";
+import Taro, {
+  useDidShow,
+  useLoad,
+  usePullDownRefresh,
+  useRouter,
+} from "@tarojs/taro";
 import { teacherRequest } from "../../api";
 import { resolveApiAssetUrl } from "../../config";
+import { classLabel } from "../../operation-summary";
 import "./index.scss";
 
 const h = React.createElement;
@@ -17,110 +23,161 @@ const statusFilters = [
 ];
 
 export default function DailyReportPage() {
-  const [result, setResult] = useState({ date: todayKey(), items: [] });
-  const [date, setDate] = useState(todayKey());
-  const [classId, setClassId] = useState("");
+  const { params } = useRouter();
+  const directStudent = useRef(params?.studentId || "");
+  const [view, setView] = useState({
+    date: todayKey(),
+    classId: params?.classId || "",
+    status: "",
+    studentId: directStudent.current,
+  });
+  const viewRef = useRef(view);
+  const { date, classId, status, studentId } = view;
+  const [result, setResult] = useState({ items: [] });
   const [classOptions, setClassOptions] = useState([]);
-  const [status, setStatus] = useState("");
-  const [needsAttention, setNeedsAttention] = useState("");
+  const [needsAttention, setNeedsAttention] = useState(
+    params?.filter === "all" ? "all" : "",
+  );
   const [detail, setDetail] = useState(null);
-  const [note, setNote] = useState("");
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const loadLock = useRef(false);
-  const saveLock = useRef(false);
+  const latestRequest = useRef(0);
+  const classesRequest = useRef(0);
+
+  // Taro may deliver route parameters after the initial render.
+  useLoad((options) => {
+    if (options?.studentId) directStudent.current = options.studentId;
+    if (options?.filter === "all") setNeedsAttention("all");
+    viewRef.current = {
+      ...viewRef.current,
+      classId: options?.classId || viewRef.current.classId,
+      studentId: directStudent.current,
+    };
+    setView(viewRef.current);
+  });
 
   async function load(overrides = {}) {
-    if (loadLock.current) return;
-    loadLock.current = true;
+    const request = ++latestRequest.current;
+    const next = { ...viewRef.current, ...overrides };
+    viewRef.current = next;
+    setView(next);
     setLoading(true);
     setError("");
-    const next = {
-      date,
-      classId,
-      status,
-      needsAttention,
-      ...overrides,
-    };
+    setResult({ items: [] });
+    setDetail(null);
     try {
-      const query = [`date=${encodeURIComponent(next.date)}`];
-      if (next.classId)
-        query.push(`classId=${encodeURIComponent(next.classId)}`);
-      if (next.status) query.push(`status=${encodeURIComponent(next.status)}`);
-      if (next.needsAttention)
-        query.push(`needsAttention=${next.needsAttention}`);
-      const data = await teacherRequest(
-        `/teacher/daily-reports?${query.join("&")}`,
-      );
-      setResult(data);
-      if (!next.classId && !next.status && !next.needsAttention) {
-        setClassOptions(uniqueClasses(data.items));
+      const query = ["date=" + encodeURIComponent(next.date)];
+      if (next.studentId) {
+        const report = await teacherRequest(
+          "/teacher/students/" +
+            encodeURIComponent(next.studentId) +
+            "/daily-report?" +
+            query[0],
+        );
+        if (request !== latestRequest.current) return;
+        if (report?.student?.id !== next.studentId || report.date !== next.date)
+          throw Error("学生或日期已变化，请刷新记录");
+        // A past report can legitimately belong to the student's previous class.
+        if (
+          next.date === todayKey() &&
+          next.classId &&
+          report.class?.id !== next.classId
+        )
+          throw Error("学生班级已变化，请返回名册重新选择");
+        setDetail(report);
+      } else {
+        if (next.classId)
+          query.push("classId=" + encodeURIComponent(next.classId));
+        if (next.status)
+          query.push("status=" + encodeURIComponent(next.status));
+        const data = await teacherRequest(
+          "/teacher/daily-reports?" + query.join("&"),
+        );
+        if (request !== latestRequest.current) return;
+        if (data.date !== next.date) throw Error("记录日期已变化，请刷新");
+        setResult(data);
       }
-    } catch (loadError) {
-      setError(errorMessage(loadError, "托管报告加载失败"));
+    } catch (cause) {
+      if (request === latestRequest.current)
+        setError(errorMessage(cause, "托管记录加载失败"));
     } finally {
-      loadLock.current = false;
-      setLoading(false);
-      Taro.stopPullDownRefresh();
+      if (request === latestRequest.current) {
+        setLoading(false);
+        Taro.stopPullDownRefresh();
+      }
     }
   }
 
-  useDidShow(() => load());
-  usePullDownRefresh(() => (detail ? openDetail(detail.student.id) : load()));
-
-  async function openDetail(studentId) {
-    setLoading(true);
-    setError("");
-    try {
-      const report = await teacherRequest(
-        `/teacher/students/${studentId}/daily-report?date=${date}`,
-      );
-      setDetail(report);
-      setNote(report.teacherNote?.comment || "");
-    } catch (detailError) {
-      const message = errorMessage(detailError, "报告详情加载失败");
-      setError(message);
-      Taro.showToast({ title: message, icon: "none" });
-    } finally {
-      setLoading(false);
-      Taro.stopPullDownRefresh();
+  useDidShow(() => {
+    if (!directStudent.current) {
+      const request = ++classesRequest.current;
+      void teacherRequest("/teacher/classes")
+        .then((items) => {
+          if (classesRequest.current === request) setClassOptions(items);
+        })
+        .catch(() => {
+          if (classesRequest.current === request) setClassOptions([]);
+        });
     }
+    void load();
+  });
+  usePullDownRefresh(() => load());
+
+  function changeDate(value) {
+    if (value === date) return;
+    setNeedsAttention("");
+    void load({ date: value, status: "" });
   }
 
-  async function saveNote(publish) {
-    if (!detail || saveLock.current) return;
-    if (publish && !note.trim()) {
-      Taro.showToast({ title: "发布前请填写老师寄语", icon: "none" });
+  function back() {
+    if (directStudent.current) {
+      Taro.navigateBack();
       return;
     }
-    saveLock.current = true;
-    setSaving(true);
-    try {
-      await teacherRequest(
-        `/teacher/students/${detail.student.id}/daily-report-note`,
-        { method: "PUT", data: { date, comment: note, publish } },
-      );
-      Taro.showToast({
-        title: publish ? "寄语已发布" : "草稿已保存",
-        icon: "success",
-      });
-      await openDetail(detail.student.id);
-    } catch (saveError) {
-      Taro.showToast({
-        title: errorMessage(saveError, "寄语保存失败"),
-        icon: "none",
-      });
-    } finally {
-      saveLock.current = false;
-      setSaving(false);
-    }
+    void load({ studentId: "" });
   }
 
-  const classes = classOptions.length
-    ? classOptions
-    : uniqueClasses(result.items);
-  if (detail) {
+  const dateBar = h(
+    View,
+    { className: "report-datebar" },
+    h(
+      Picker,
+      {
+        className: "report-date-picker",
+        mode: "date",
+        value: date,
+        start: todayKey(-31),
+        end: todayKey(),
+        onChange: (event) => changeDate(event.detail.value),
+      },
+      filterChip(date),
+    ),
+    h(
+      Text,
+      {
+        className:
+          "report-date-link" + (date === todayKey(-1) ? " is-active" : ""),
+        onClick: () => changeDate(todayKey(-1)),
+      },
+      "昨天",
+    ),
+    h(
+      Text,
+      {
+        className:
+          "report-date-link" + (date === todayKey() ? " is-active" : ""),
+        onClick: () => changeDate(todayKey()),
+      },
+      date === todayKey() ? "今天" : "回到今天",
+    ),
+  );
+  const feedback = error
+    ? errorCard(error, () => load())
+    : loading
+      ? h(View, { className: "report-empty" }, "正在加载托管记录…")
+      : null;
+
+  if (studentId) {
     return h(
       View,
       { className: "daily-report-page" },
@@ -129,85 +186,34 @@ export default function DailyReportPage() {
         { className: "report-detail-top" },
         h(
           Text,
-          { className: "report-back", onClick: () => setDetail(null) },
-          "‹ 返回列表",
+          { className: "report-back", onClick: back },
+          directStudent.current ? "‹ 返回名册" : "‹ 返回列表",
         ),
-        h(Text, { className: "report-detail-date" }, date),
         h(
           Text,
-          {
-            className: "report-refresh",
-            onClick: () => openDetail(detail.student.id),
-          },
+          { className: "report-refresh", onClick: () => !loading && load() },
           "刷新",
         ),
       ),
-      error ? errorCard(error, () => openDetail(detail.student.id)) : null,
-      fullReport(detail, true),
-      h(
-        View,
-        { className: "report-note-editor" },
-        h(
-          View,
-          { className: "report-section-heading" },
-          h(Text, { className: "report-section-title" }, "老师寄语"),
-          h(
-            Text,
-            {
-              className: `report-note-state${detail.teacherNote?.isPublished ? " report-note-state--published" : ""}`,
-            },
-            detail.teacherNote?.isPublished ? "已发布" : "草稿 / 未发布",
-          ),
-        ),
-        h(Textarea, {
-          className: "report-note-input",
-          maxlength: 500,
-          value: note,
-          placeholder: "写一句给家长的今日寄语（最多 500 字）",
-          onInput: (event) => setNote(event.detail.value),
-        }),
-        h(Text, { className: "report-note-count" }, `${note.length}/500`),
-        h(
-          View,
-          { className: "report-note-actions" },
-          h(
-            View,
-            {
-              className: `report-button report-button--secondary${saving ? " report-button--busy" : ""}`,
-              onClick: () => !saving && saveNote(false),
-            },
-            h(
-              Text,
-              null,
-              detail.teacherNote?.isPublished ? "取消发布并保存" : "保存草稿",
-            ),
-          ),
-          h(
-            View,
-            {
-              className: `report-button${saving ? " report-button--busy" : ""}`,
-              onClick: () => !saving && saveNote(true),
-            },
-            h(
-              Text,
-              null,
-              saving
-                ? "保存中"
-                : detail.teacherNote?.isPublished
-                  ? "重新发布"
-                  : "发布寄语",
-            ),
-          ),
-        ),
-        h(
-          Text,
-          { className: "report-note-hint" },
-          "发布只影响寄语可见性，接送、流程、照护等事实始终实时更新。",
-        ),
-      ),
+      dateBar,
+      feedback || (detail && fullReport(detail)),
     );
   }
-
+  const classes = classOptions.length
+    ? classOptions
+    : uniqueClasses(result.items);
+  const withAlerts = result.items.filter((item) => item.attention?.count > 0);
+  const priority = withAlerts.filter(
+    (item) => item.attention.needsAttentionCount > 0,
+  );
+  const visible =
+    needsAttention === "priority"
+      ? priority
+      : needsAttention === "all"
+        ? withAlerts
+        : result.items;
+  const alertCount = (key) =>
+    result.items.reduce((sum, item) => sum + (item.attention?.[key] || 0), 0);
   return h(
     View,
     { className: "daily-report-page" },
@@ -217,12 +223,12 @@ export default function DailyReportPage() {
       h(
         View,
         null,
-        h(Text, { className: "report-hero__eyebrow" }, date),
-        h(Text, { className: "report-hero__title" }, "学生托管报告"),
+
+        h(Text, { className: "report-hero__title" }, "班级提醒"),
         h(
           Text,
           { className: "report-hero__hint" },
-          "按学生查看今日事实，寄语单独保存与发布",
+          "按事件统计，含已处理的提醒",
         ),
       ),
       h(
@@ -234,40 +240,30 @@ export default function DailyReportPage() {
         loading ? "加载中" : "刷新",
       ),
     ),
-    error ? errorCard(error, load) : null,
+    dateBar,
     h(
       View,
       { className: "report-filter-card" },
-      h(
-        Picker,
-        {
-          mode: "date",
-          value: date,
-          end: todayKey(),
-          onChange: (event) => {
-            const value = event.detail.value;
-            setDate(value);
-            load({ date: value });
-          },
-        },
-        filterChip(`日期 ${date}`),
-      ),
-      classes.length > 1
+      classes.length > 1 || classId
         ? h(
             Picker,
             {
               mode: "selector",
-              range: ["全部班级", ...classes.map((item) => item.name)],
+              range: ["全部班级", ...classes.map(classLabel)],
+              value: classes.findIndex((item) => item.id === classId) + 1,
               onChange: (event) => {
                 const index = Number(event.detail.value);
                 const value = index ? classes[index - 1].id : "";
-                setClassId(value);
                 load({ classId: value });
               },
             },
             filterChip(
               classId
-                ? classes.find((item) => item.id === classId)?.name
+                ? classLabel(
+                    classes.find((item) => item.id === classId) || {
+                      name: "切换班级",
+                    },
+                  )
                 : "全部班级",
             ),
           )
@@ -277,9 +273,9 @@ export default function DailyReportPage() {
         {
           mode: "selector",
           range: statusFilters.map((item) => item[1]),
+          value: statusFilters.findIndex(([key]) => key === status),
           onChange: (event) => {
             const value = statusFilters[Number(event.detail.value)][0];
-            setStatus(value);
             load({ status: value });
           },
         },
@@ -287,45 +283,74 @@ export default function DailyReportPage() {
           statusFilters.find((item) => item[0] === status)?.[1] || "全部状态",
         ),
       ),
-      h(
-        View,
-        {
-          onClick: () => {
-            const value = needsAttention === "true" ? "" : "true";
-            setNeedsAttention(value);
-            load({ needsAttention: value });
+    ),
+    h(
+      View,
+      { className: "report-alerts" },
+      ...[
+        ["", "全部学生", result.items.length + " 人"],
+        ["all", "全部提醒", alertCount("count") + " 条"],
+        ["priority", "优先关注", alertCount("needsAttentionCount") + " 条"],
+      ].map(([value, label, count]) =>
+        h(
+          View,
+          {
+            key: label,
+            className:
+              "report-alert-tab" +
+              (needsAttention === value ? " is-active" : ""),
+            onClick: () => setNeedsAttention(value),
           },
-        },
-        filterChip(needsAttention === "true" ? "仅需关注 ✓" : "需要关注"),
+          h(Text, null, label),
+          h(Text, { className: "alert-total" }, loading || error ? "—" : count),
+        ),
       ),
     ),
     h(
       View,
       { className: "report-list-heading" },
-      h(Text, { className: "report-list-title" }, "班级日报摘要"),
+      h(
+        Text,
+        { className: "report-list-title" },
+        needsAttention ? "有提醒的学生" : "托管记录",
+      ),
       h(
         Text,
         { className: "report-list-count" },
-        `${result.items.length} 名学生`,
+        loading || error ? "—" : `${visible.length} 名学生`,
       ),
     ),
-    result.items.length
-      ? h(
-          View,
-          { className: "report-student-list" },
-          ...result.items.map((item) =>
-            summaryCard(item, () => openDetail(item.student.id)),
-          ),
-        )
-      : h(
-          View,
-          { className: "report-empty" },
-          h(
-            Text,
-            null,
-            loading ? "正在加载报告…" : "当前筛选条件下暂无学生报告",
-          ),
-        ),
+    feedback ||
+      (visible.length
+        ? h(
+            View,
+            { className: "report-student-list" },
+            ...visible.map((item) =>
+              summaryCard(item, () => load({ studentId: item.student.id })),
+            ),
+          )
+        : h(
+            View,
+            { className: "report-empty" },
+            h(
+              Text,
+              null,
+              needsAttention ? "当前范围内暂无此类提醒" : "当前范围内暂无学生",
+            ),
+            needsAttention || status
+              ? h(
+                  Text,
+                  {
+                    className: "report-view-all",
+                    onClick: () => {
+                      setNeedsAttention("");
+                      if (status) void load({ status: "" });
+                    },
+                  },
+                  "查看全部学生",
+                )
+              : null,
+          )),
   );
 }
 
@@ -360,7 +385,7 @@ function summaryCard(report, onClick) {
         ? h(
             Text,
             { className: "report-student__facts" },
-            report.absence?.remark || "今日无门店托管记录",
+            report.absence?.remark || "当日无托管记录",
           )
         : h(
             Text,
@@ -368,32 +393,27 @@ function summaryCard(report, onClick) {
             workflow
               ? `流程 ${workflow.processed}/${workflow.total} 已处理`
               : "暂无流程记录",
-            ` · 饮水 ${report.care?.summary?.water?.hasRecord ? `${report.care.summary.water.count} 次` : "暂无记录"}`,
+            report.care?.summary?.water?.hasRecord
+              ? ` · 饮水 ${report.care.summary.water.count} 次`
+              : "",
           ),
       report.attention?.count
         ? h(
             Text,
             { className: "report-student__warning" },
-            `⚠ ${report.attention.count} 条需要关注`,
+            `${report.attention.count} 条提醒 · ${report.attention.needsAttentionCount} 条优先`,
           )
         : h(Text, { className: "report-student__ok" }, "无已记录异常"),
     ),
     h(
       View,
       { className: "report-student__side" },
-      h(
-        Text,
-        {
-          className: report.notePublished ? "report-published" : "report-draft",
-        },
-        report.notePublished ? "寄语已发布" : "寄语未发布",
-      ),
-      h(Text, { className: "report-student__link" }, "预览 ›"),
+      h(Text, { className: "report-student__link" }, "查看记录 ›"),
     ),
   );
 }
 
-function fullReport(report, teacherView) {
+function fullReport(report) {
   if (report.isAbsent) {
     return h(
       React.Fragment,
@@ -402,7 +422,7 @@ function fullReport(report, teacherView) {
       h(
         View,
         { className: "report-section report-absence" },
-        h(Text, { className: "report-section-title" }, "今日无门店托管记录"),
+        h(Text, { className: "report-section-title" }, "当日无托管记录"),
         h(
           Text,
           { className: "report-absence__text" },
@@ -424,16 +444,16 @@ function fullReport(report, teacherView) {
     reportHeader(report),
     report.attention?.items?.length
       ? reportSection(
-          "需要关注",
+          "全部提醒",
           report.attention.items.map((item) =>
             factRow(
               item.label,
-              `${levelText(item.level)}${item.happenedAt ? ` · ${timeText(item.happenedAt)}` : ""}`,
+              `${item.level === "high" ? "优先关注" : levelText(item.level)}${item.happenedAt ? ` · ${timeText(item.happenedAt)}` : ""}`,
               "danger",
             ),
           ),
         )
-      : reportSection("需要关注", [
+      : reportSection("全部提醒", [
           factRow(
             "暂无已记录异常",
             "普通待处理和暂无记录不会被标记为异常",
@@ -453,7 +473,7 @@ function fullReport(report, teacherView) {
         : [emptyRow("暂无接送记录")],
     ),
     reportSection(
-      "今日托管流程",
+      "托管流程",
       report.workflow?.steps?.length
         ? report.workflow.steps.map((item) => detailWorkflowRow(item))
         : [emptyRow("暂无流程记录")],
@@ -461,9 +481,9 @@ function fullReport(report, teacherView) {
         ? `${report.workflow.summary.processed}/${report.workflow.summary.total} 已处理`
         : "",
     ),
-    reportSection("今日生活", careRows(report.care)),
+    reportSection("生活照护", careRows(report.care)),
     reportSection(
-      "今日作业",
+      "作业",
       report.homework?.items?.length
         ? report.homework.items.map((item) =>
             factRow(
@@ -479,14 +499,14 @@ function fullReport(report, teacherView) {
         ? report.growth.items.map((item) => factRow(item.title, item.content))
         : [emptyRow("暂无成长反馈")],
     ),
-    teacherView && report.workflow?.summary?.pending && report.status === "left"
+    report.workflow?.summary?.pending && report.status === "left"
       ? h(
           View,
           { className: "report-inline-warning" },
           h(
             Text,
             null,
-            `已离店但仍有 ${report.workflow.summary.pending} 个未处理步骤；报告不会自动改写状态。`,
+            `已离店，仍有 ${report.workflow.summary.pending} 个环节未处理。`,
           ),
         )
       : null,
@@ -505,14 +525,14 @@ function reportHeader(report) {
     h(
       Text,
       { className: "report-overview__name" },
-      `${report.student.name}的托管报告`,
+      `${report.student.name}的托管记录`,
     ),
     h(Text, { className: "report-overview__status" }, report.statusLabel),
     h(
       Text,
       { className: "report-overview__meta" },
       report.attention?.count
-        ? `⚠ ${report.attention.count} 条需要关注`
+        ? `${report.attention.count} 条提醒 · ${report.attention.needsAttentionCount} 条优先`
         : "暂无已记录异常",
     ),
   );
@@ -562,22 +582,15 @@ function detailWorkflowRow(item) {
 }
 
 function careRows(care) {
-  const rows = [
-    factRow(
-      "点心",
-      care?.meal?.snack ? careValueText(care.meal.snack.value) : "暂无记录",
-    ),
-    factRow(
-      "晚餐",
-      care?.meal?.dinner ? careValueText(care.meal.dinner.value) : "暂无记录",
-    ),
-    factRow(
-      "饮水",
-      care?.water?.hasRecord ? `${care.water.count} 次` : "暂无记录",
-    ),
-    factRow("休息", care?.rest ? restText(care.rest) : "暂无记录"),
-    factRow("情绪", care?.mood ? careValueText(care.mood.value) : "暂无记录"),
-  ];
+  const rows = [];
+  if (care?.meal?.snack)
+    rows.push(factRow("点心", careValueText(care.meal.snack.value)));
+  if (care?.meal?.dinner)
+    rows.push(factRow("晚餐", careValueText(care.meal.dinner.value)));
+  if (care?.water?.hasRecord)
+    rows.push(factRow("饮水", `${care.water.count} 次`));
+  if (care?.rest) rows.push(factRow("休息", restText(care.rest)));
+  if (care?.mood) rows.push(factRow("情绪", careValueText(care.mood.value)));
   (care?.exceptions || []).forEach((item) => {
     rows.push(
       h(
@@ -592,7 +605,7 @@ function careRows(care) {
           h(
             Text,
             { className: "report-fact__title" },
-            `异常记录 · ${careExceptionCategoryText(item.category)}`,
+            `特殊情况 · ${careExceptionCategoryText(item.category)}`,
           ),
           h(
             Text,
@@ -613,7 +626,7 @@ function careRows(care) {
       ),
     );
   });
-  return rows;
+  return rows.length ? rows : [emptyRow("暂无照护记录")];
 }
 
 function factRow(title, copy, tone = "") {
@@ -670,8 +683,8 @@ function uniqueClasses(items) {
   items.forEach((item) => map.set(item.class.id, item.class));
   return Array.from(map.values());
 }
-function todayKey() {
-  const value = new Date(Date.now() + 8 * 60 * 60 * 1000);
+function todayKey(offset = 0) {
+  const value = new Date(Date.now() + (8 + offset * 24) * 60 * 60 * 1000);
   return value.toISOString().slice(0, 10);
 }
 function timeText(value) {
@@ -734,7 +747,9 @@ function careExceptionCategoryText(value) {
       injury: "受伤",
       behavior: "行为异常",
       other: "其他",
-    }[value] || value || "其他"
+    }[value] ||
+    value ||
+    "其他"
   );
 }
 function restText(record) {

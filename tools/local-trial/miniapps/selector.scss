@@ -1,0 +1,132 @@
+.trial-page {
+  box-sizing: border-box;
+  min-height: 100vh;
+  padding: 38px 30px calc(36px + env(safe-area-inset-bottom));
+  background: #f5f0eb;
+  color: #19322a;
+  font-size: 26px;
+  line-height: 1.5;
+}
+.trial-intro {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.trial-brand {
+  font-weight: 600;
+  color: #467060;
+  letter-spacing: 2px;
+}
+.trial-badge {
+  border: 1px solid #a6c6b8;
+  padding: 6px 18px;
+  border-radius: 36px;
+  color: #256a52;
+  font-size: 22px;
+}
+.trial-heading {
+  display: block;
+  margin-top: 22px;
+  font-size: 48px;
+  line-height: 1.35;
+  font-weight: 700;
+}
+.trial-caption {
+  display: block;
+  margin-top: 10px;
+  color: #62746d;
+}
+.trial-section {
+  display: block;
+  color: #416458;
+  font-weight: 600;
+  margin: 32px 4px 14px;
+}
+.trial-list {
+  overflow: hidden;
+  background: #fff;
+  border: 1px solid #ece8e2;
+  border-radius: 24px;
+}
+.trial-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 118px;
+  margin: 0;
+  padding: 20px 26px;
+  color: #19322a;
+  background: #fff;
+  text-align: left;
+  font-size: 26px;
+  line-height: 1.4;
+  border: none;
+  border-radius: 0;
+}
+.trial-row::after {
+  border: 0;
+}
+.trial-row + .trial-row {
+  border-top: 1px solid #edf0ec;
+}
+.trial-row--tapped {
+  background: #f3f8f5;
+}
+.trial-count {
+  flex: none;
+  min-width: 92px;
+  background: #e7f4ed;
+  border-radius: 16px;
+  color: #23684f;
+  font-size: 26px;
+  font-weight: 600;
+  text-align: center;
+  line-height: 68px;
+}
+.trial-row--register .trial-count,
+.trial-row--teacher .trial-count,
+.trial-row--parent .trial-count {
+  background: #27775c;
+  color: #fff;
+}
+.trial-row--practical .trial-count,
+.trial-row--safety .trial-count {
+  color: #925f1f;
+  background: #fff1db;
+}
+.trial-copy {
+  flex: 1;
+  min-width: 0;
+  margin: 0 20px;
+}
+.trial-label {
+  display: block;
+  font-size: 30px;
+  font-weight: 600;
+}
+.trial-hint {
+  display: block;
+  font-size: 24px;
+  color: #687971;
+  font-weight: 400;
+  margin-top: 5px;
+}
+.trial-arrow {
+  color: #729687;
+  font-size: 42px;
+}
+.trial-note {
+  display: block;
+  margin: 28px auto 0;
+  font-size: 23px;
+  color: #63766e;
+  text-align: center;
+}
+.trial-error {
+  display: block;
+  margin-top: 16px;
+  padding: 18px 22px;
+  background: #fff4e9;
+  border-radius: 16px;
+  color: #9e4828;
+}

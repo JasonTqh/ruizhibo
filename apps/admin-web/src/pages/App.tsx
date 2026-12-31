@@ -1,3 +1,4 @@
+import { OnboardingPanel } from "./OnboardingPanel";
 const teacherPositionOptions = [
   { value: "teacher", label: "教师" },
   { value: "supervisor", label: "校区主管" },
@@ -207,7 +208,7 @@ const classReferenceLabels = {
   homeworkAssignments: "作业",
   teachingRecords: "教学记录",
   lessonPlans: "教案",
-  notices: "通知/任务",
+  notices: "家长通知",
   pickupRecords: "班级安全接送记录",
   studentGuardians: "学生家长绑定",
   studentAttendance: "学生考勤",
@@ -264,12 +265,15 @@ const teacherReferenceLabels = {
   researchParticipations: "参与教研活动",
   growthRecords: "成长记录",
   sentMessages: "发送消息",
-  notices: "通知/任务",
+  notices: "家长通知",
   conversations: "家校会话",
   pickupRecords: "安全接送责任记录",
   careRecords: "生活照护记录",
   dailyReportNotes: "日报寄语",
   trainingAssignments: "本人培训轮次",
+  onboardingInvitations: "创建的入职邀请",
+  onboardingPlacements: "任职历史",
+  onboardingInvitationUses: "注册邀请记录",
   mentoredTrainingAssignments: "带教培训轮次",
   trainingPracticalChecks: "实操检查记录",
   trainingSafetyActions: "安全确认记录",
@@ -339,6 +343,7 @@ function workflowFormValues(template?: WorkflowTemplate) {
 
 const modules = [
   { key: "dashboard", label: "工作台" },
+  { key: "onboarding", label: "教师入职" },
   { key: "training", label: "教师培训", children: academySections.map(section => ({ key: `training_${section.key}`, label: section.label })) },
   { key: "organization", label: "校区与班级", children: [
     { key: "campuses", label: "校区总览" },
@@ -372,6 +377,7 @@ export function App() {
   const [loginLoading, setLoginLoading] = useState(false);
   const [refreshLoading, setRefreshLoading] = useState(Boolean(token));
   const [refreshError, setRefreshError] = useState("");
+  const trainingRefresh = useRef<(() => Promise<void>) | null>(null);
   const [teachers, setTeachers] = useState<UserSummary[]>([]);
   const [campuses, setCampuses] = useState<CampusSummary[]>([]);
   const [parents, setParents] = useState<ParentSummary[]>([]);
@@ -421,10 +427,11 @@ export function App() {
     return (body as ApiResult<T>).data;
   }
 
-  async function refreshAll() {
+  async function refreshAll(includeTraining = false) {
     if (!token) return;
     setRefreshLoading(true);
     setRefreshError("");
+    const training = includeTraining ? trainingRefresh.current?.() : undefined;
     try {
       const [
         nextTeachers,
@@ -456,6 +463,7 @@ export function App() {
       setRefreshError(nextError);
       throw error;
     } finally {
+      await training;
       setRefreshLoading(false);
     }
   }
@@ -630,7 +638,7 @@ export function App() {
           <Space>
             <Button
               loading={refreshLoading}
-              onClick={() => void refreshAll().catch(() => undefined)}
+              onClick={() => void refreshAll(true).catch(() => undefined)}
             >
               刷新
             </Button>
@@ -648,7 +656,8 @@ export function App() {
               action={
                 <Button
                   size="small"
-                  onClick={() => void refreshAll().catch(() => undefined)}
+                  loading={refreshLoading}
+                  onClick={() => void refreshAll(true).catch(() => undefined)}
                 >
                   重试
                 </Button>
@@ -696,8 +705,11 @@ export function App() {
                 setActiveKey("training_assignments");
               }}
             />
+          ) : activeKey === "onboarding" ? (
+            <OnboardingPanel request={request} campuses={campuses} classes={classes} refreshAll={refreshAll} />
           ) : activeKey.startsWith("training_") ? (
             <TrainingPanel
+              refreshRef={trainingRefresh}
               section={activeKey.slice("training_".length)}
               onSectionChange={(section) => {
                 setTrainingTeacherId(null);
@@ -1160,11 +1172,6 @@ function TeachersPanel({
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
   const [canAssignTraining, setCanAssignTraining] = useState(false);
-  const [trainingSubjects, setTrainingSubjects] = useState<{
-    campuses: CampusSummary[];
-    teachers: UserSummary[];
-    mentors: UserSummary[];
-  }>({ campuses: [], teachers: [], mentors: [] });
   const [editing, setEditing] = useState<UserSummary | null>(null);
   const [referenceTarget, setReferenceTarget] = useState<{
     record: UserSummary;
@@ -1173,17 +1180,8 @@ function TeachersPanel({
 
   useEffect(() => {
     let active = true;
-    void request<any>("/admin/training/capabilities")
-      .then(async (capabilities) => {
-        if (!capabilities.trainingManage) return;
-        const subjects = await request<any>(
-          "/admin/training/assignment-subjects",
-        );
-        if (active) {
-          setCanAssignTraining(true);
-          setTrainingSubjects(subjects);
-        }
-      })
+    void request<{ centralEnabled: boolean }>("/auth/teacher-registration-config")
+      .then(config => { if (active) setCanAssignTraining(config.centralEnabled); })
       .catch(() => undefined);
     return () => {
       active = false;
@@ -1267,12 +1265,12 @@ function TeachersPanel({
               });
               form.resetFields();
               await refreshAll();
-              antdMessage.success("教师身份创建成功，请在班级管理中分配班级");
+              antdMessage.success("基础教师身份已创建，请在教师入职管理中跟进培训和岗位分配");
             })
           }
         >
         <Typography.Paragraph type="secondary">
-          可使用已有管理员或家长的手机号新增教师身份；同一手机号不能重复创建教师。各身份的密码、微信绑定、权限和启停状态独立，创建后仍需单独分配班级。
+          可使用已有管理员或家长的手机号新增教师身份；同一手机号不能重复创建教师。各身份的密码、微信绑定、权限和启停状态独立，创建后先完成总部培训，合格后再安排岗位。
         </Typography.Paragraph>
           <Form.Item name="name" rules={[{ required: true }]}>
             <Input placeholder="姓名" />
@@ -1289,75 +1287,7 @@ function TeachersPanel({
               <Switch />
             </Form.Item>
           ) : null}
-          {canAssignTraining ? (
-            <Form.Item noStyle shouldUpdate>
-              {({ getFieldValue }) =>
-                getFieldValue("assignTraining") ? (
-                  <>
-                    <Form.Item
-                      name="campusId"
-                      rules={[{ required: true, message: "请选择培训校区" }]}
-                    >
-                      <Select
-                        placeholder="培训校区"
-                        style={{ width: 170 }}
-                        options={trainingSubjects.campuses.map((campus) => ({
-                          value: campus.id,
-                          label: campus.name,
-                        }))}
-                      />
-                    </Form.Item>
-                    <Form.Item
-                      name="mentorId"
-                      rules={[{ required: true, message: "请选择带教负责人" }]}
-                    >
-                      <Select
-                        placeholder="带教负责人"
-                        style={{ width: 170 }}
-                        options={trainingSubjects.mentors
-                          .filter((teacher) => teacher.status === "active")
-                          .map((teacher) => ({
-                            value: teacher.id,
-                            label: teacher.name,
-                          }))}
-                      />
-                    </Form.Item>
-                  </>
-                ) : null
-              }
-            </Form.Item>
-          ) : null}
-          <Form.Item name="teacherPositions" label="岗位">
-            <Select
-              placeholder="选择岗位"
-              style={{ width: 170 }}
-              mode="multiple"
-              options={teacherPositionOptions}
-            />
-          </Form.Item>
-          <Form.Item noStyle shouldUpdate>
-            {({ getFieldValue }) =>
-              getFieldValue("teacherPositions")?.includes("supervisor") ? (
-                <Form.Item
-                  name="managedCampusIds"
-                  label="管理校区"
-                  extra="可多选；未配置时仅能查看本人记录。此配置不分配培训权限。"
-                >
-                  <Select
-                    mode="multiple"
-                    allowClear
-                    placeholder="选择主管负责的校区"
-                    style={{ minWidth: 240, maxWidth: "100%" }}
-                    options={campuses.map((c) => ({
-                      value: c.id,
-                      label: c.name,
-                    }))}
-                  />
-                </Form.Item>
-              ) : null
-            }
-          </Form.Item>
-
+          <Typography.Text type="secondary">新教师先参加总部培训；任职校区、班级和岗位请在教师入职管理中安排。</Typography.Text>
           <Button type="primary" htmlType="submit">
             创建
           </Button>
@@ -1394,7 +1324,7 @@ function TeachersPanel({
             key: "employmentStatus",
             label: "在职状态",
             value: (r: any) =>
-              r.employmentStatus === "resigned" ? "已离职" : "在职",
+              r.employmentStatus === "resigned" ? "已离职" : r.employmentStatus === "prehire" ? "待入职" : "在职",
           },
         ]}
         columns={[
@@ -1452,7 +1382,7 @@ function TeachersPanel({
             dataIndex: "employmentStatus",
             render: (value) => (
               <Tag color={value === "resigned" ? "default" : "green"}>
-                {value === "resigned" ? "已离职" : "在职"}
+                {value === "resigned" ? "已离职" : value === "prehire" ? "待入职" : "在职"}
               </Tag>
             ),
           },
@@ -1583,6 +1513,7 @@ function TeachersPanel({
           >
             <Select
               options={[
+                { label: "待入职", value: "prehire" },
                 { label: "在职", value: "employed" },
                 { label: "离职", value: "resigned" },
               ]}

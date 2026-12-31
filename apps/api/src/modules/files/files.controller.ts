@@ -1,3 +1,4 @@
+import { AllowPrehireTeacher } from "../auth/teacher-duty";
 import {
   Body,
   BadRequestException,
@@ -71,6 +72,7 @@ export class FilesController {
     return this.filesService.uploadTraining(user.id, file);
   }
 
+  @AllowPrehireTeacher()
   @Get("training/:assetId/access")
   trainingAccess(
     @CurrentUser() user: AuthUser,

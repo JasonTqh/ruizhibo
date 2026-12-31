@@ -37,21 +37,24 @@ export class TrainingPracticalService {
       actorId,
       TrainingPermission.practical_confirm,
     );
-    const hasGlobal = practicalScope === null;
-    const campusIds = hasGlobal ? null : [...new Set(practicalScope ?? [])];
+    const campusIds =
+      practicalScope === null ? null : [...new Set(practicalScope)];
     const items = await this.prisma.trainingAssignmentCourse.findMany({
       where: {
         status: TrainingCourseStatus.awaiting_practical,
-        assignment: {
-          OR: [
-            { mentorId: actorId },
-            ...(campusIds === null
-              ? [{}]
-              : campusIds.length
-                ? [{ campusId: { in: campusIds } }]
-                : []),
-          ],
-        },
+        // Prisma ignores {} inside OR. A global reviewer also sees central
+        // onboarding courses that have neither a campus nor a mentor.
+        assignment:
+          campusIds === null
+            ? undefined
+            : {
+                OR: [
+                  { mentorId: actorId, scope: "campus" },
+                  ...(campusIds.length
+                    ? [{ campusId: { in: campusIds } }]
+                    : []),
+                ],
+              },
       },
       orderBy: { updatedAt: "asc" },
       include: {
@@ -74,7 +77,7 @@ export class TrainingPracticalService {
     });
     if (!items.length && campusIds?.length === 0) {
       const direct = await this.prisma.trainingAssignment.count({
-        where: { mentorId: actorId },
+        where: { mentorId: actorId, scope: "campus" },
       });
       if (!direct) throw new ForbiddenException("没有实操确认权限或带教任务");
     }

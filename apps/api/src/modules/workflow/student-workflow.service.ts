@@ -20,6 +20,12 @@ import {
   parseBusinessDate,
 } from "../common/business-date";
 import { assertOwnedFileAssetUrls } from "../files/file-asset-policy";
+import { PickupService } from "../pickup/pickup.service";
+import {
+  assertCurrentClass,
+  lockStudentDay,
+  inCareIds,
+} from "../pickup/student-day-lock";
 import { PrismaService } from "../prisma/prisma.service";
 
 interface StudentActionInput {
@@ -54,11 +60,33 @@ type WorkflowClient = Pick<
 
 const MAX_ADMIN_WORKFLOW_RANGE_DAYS = 31;
 
+// Pickup, travel and departure have their own status transitions. All other
+// steps default to on-site for batch actions, including custom meal activities.
+const TRANSPORT_STEPS = new Set([
+  "arrive",
+  "arrival",
+  "leave",
+  "departure",
+  "pickup",
+  "picked_up",
+  "transit",
+  "in_transit",
+  "pickup_from_school",
+  "picked_up_from_school",
+  "arrived_at_center",
+  "left_center",
+]);
+
+export function requiresInCare(step: { stepKey: string }) {
+  return !TRANSPORT_STEPS.has(step.stepKey.toLowerCase());
+}
+
 @Injectable()
 export class StudentWorkflowService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly pickup: PickupService = new PickupService(prisma, audit),
   ) {}
 
   async teacherToday(teacherId: string) {
@@ -105,7 +133,9 @@ export class StudentWorkflowService {
     }
 
     await this.ensureStudentRows(sessionIds, date);
-    return { data: await this.teacherSessionViews(sessionIds, date) };
+    return {
+      data: await this.teacherSessionViews(sessionIds, date, teacherId),
+    };
   }
 
   async completeStudent(
@@ -159,6 +189,119 @@ export class StudentWorkflowService {
     );
   }
 
+  async followUp(
+    teacherId: string,
+    sessionId: string,
+    stepId: string,
+    studentId: string,
+    result: string,
+  ) {
+    const { followUp } = await this.handleException(
+      teacherId,
+      sessionId,
+      stepId,
+      studentId,
+      "follow-up",
+      result,
+    );
+    return { data: followUp };
+  }
+
+  async confirmArrival(
+    teacherId: string,
+    sessionId: string,
+    stepId: string,
+    studentId: string,
+    result?: string,
+  ) {
+    const data = await this.handleException(
+      teacherId,
+      sessionId,
+      stepId,
+      studentId,
+      "confirm-arrival",
+      result,
+    );
+    return { data };
+  }
+
+  private async handleException(
+    teacherId: string,
+    sessionId: string,
+    stepId: string,
+    studentId: string,
+    action: "follow-up" | "confirm-arrival",
+    result?: string,
+  ) {
+    const confirmArrival = action === "confirm-arrival";
+    const context = await this.teacherStepContext(
+      teacherId,
+      sessionId,
+      stepId,
+      studentId,
+    );
+    if (confirmArrival && context.step.stepKey !== "arrive") {
+      throw new ConflictException("仅到校签到异常可在此确认到店");
+    }
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockStep(tx, stepId);
+      await lockStudentDay(tx, [studentId], context.date);
+      await assertCurrentClass(tx, teacherId, context.classId, [studentId]);
+      const row = await tx.studentWorkflowStep.findUnique({
+        where: {
+          workflowStepId_studentId: { workflowStepId: stepId, studentId },
+        },
+        select: { id: true, status: true, followUp: true },
+      });
+      if (!row || row.status !== StudentWorkflowStepStatus.exception) {
+        throw new ConflictException("只有已登记异常的学生可以补记结果");
+      }
+      let followUp = row.followUp;
+      if (followUp) {
+        // A supplied draft means the teacher has not seen the saved result.
+        if (!confirmArrival || result !== undefined)
+          throw new ConflictException("该异常已有跟进记录，请刷新查看");
+      } else {
+        const text = result?.trim();
+        if (!text) throw new BadRequestException("请填写跟进结果");
+        if (Array.from(text).length > 500)
+          throw new BadRequestException("跟进结果不能超过 500 字");
+        const teacher = await tx.user.findUniqueOrThrow({
+          where: { id: teacherId },
+          select: { name: true },
+        });
+        followUp = await tx.studentWorkflowFollowUp.create({
+          data: {
+            studentStepId: row.id,
+            teacherId,
+            teacherName: teacher.name,
+            result: text,
+          },
+        });
+        await this.audit.log(
+          {
+            userId: teacherId,
+            action: "teacher.studentWorkflow.followUp",
+            targetType: "StudentWorkflowStep",
+            targetId: row.id,
+            detail: { sessionId, workflowStepId: stepId, studentId },
+          },
+          tx,
+        );
+      }
+      const arrival = confirmArrival
+        ? await this.pickup.confirmArrivalInTransaction(
+            tx,
+            teacherId,
+            studentId,
+            context.classId,
+            context.date,
+          )
+        : null;
+      return { followUp, arrival };
+    });
+  }
+
   async batchComplete(
     teacherId: string,
     sessionId: string,
@@ -179,9 +322,15 @@ export class StudentWorkflowService {
       imageOnly: true,
       invalidMessage: "流程图片无效、不属于当前教师或文件场景不是 workflow",
     });
-    const requestedIds = input.studentIds
-      ? Array.from(new Set(input.studentIds))
-      : undefined;
+    const requestedIds = input.studentIds;
+    if (
+      requestedIds !== undefined &&
+      (!Array.isArray(requestedIds) ||
+        !requestedIds.length ||
+        new Set(requestedIds).size !== requestedIds.length)
+    ) {
+      throw new BadRequestException("请选择学生，名单中不能有重复学生");
+    }
     const handledAt = new Date();
 
     const result = await this.prisma.$transaction(async (transaction) => {
@@ -201,52 +350,77 @@ export class StudentWorkflowService {
       }
 
       const activeIds = activeStudents.map((student) => student.id);
-      if (activeIds.length > 0) {
-        await transaction.studentWorkflowStep.createMany({
-          data: activeIds.map((studentId) => ({
-            workflowStepId: stepId,
-            studentId,
-          })),
-          skipDuplicates: true,
-        });
-      }
-      const absences = activeIds.length
-        ? await transaction.attendanceEvent.findMany({
-            where: {
-              studentId: { in: activeIds },
-              type: AttendanceType.absence,
-              happenedAt: chinaDayInstantRange(context.date),
-            },
-            select: { studentId: true },
-          })
-        : [];
+      if (!activeIds.length)
+        throw new ConflictException("当前班级没有可打卡学生");
+      await lockStudentDay(transaction, activeIds, context.date);
+      const campusId = await assertCurrentClass(
+        transaction,
+        teacherId,
+        context.classId,
+        activeIds,
+      );
+      await transaction.studentWorkflowStep.createMany({
+        data: activeIds.map((studentId) => ({
+          workflowStepId: stepId,
+          studentId,
+        })),
+        skipDuplicates: true,
+      });
+      const absences = await transaction.attendanceEvent.findMany({
+        where: {
+          studentId: { in: activeIds },
+          type: AttendanceType.absence,
+          happenedAt: chinaDayInstantRange(context.date),
+        },
+        select: { studentId: true },
+      });
       const absentIds = new Set(absences.map((event) => event.studentId));
       if (requestedIds && absentIds.size > 0) {
         throw new ConflictException(
           "批量列表包含今日已登记缺勤的学生，未执行任何操作",
         );
       }
-      const eligibleIds = activeIds.filter((id) => !absentIds.has(id));
+      const present = requiresInCare(context.step)
+        ? await inCareIds(
+            transaction,
+            activeIds,
+            campusId,
+            context.date,
+            handledAt,
+          )
+        : null;
+      const eligibleIds = activeIds.filter(
+        (id) => !absentIds.has(id) && (!present || present.has(id)),
+      );
+      if (
+        !eligibleIds.length ||
+        (requestedIds && eligibleIds.length !== requestedIds.length)
+      ) {
+        throw new ConflictException(
+          "名单中有学生未到店、已离店或不符合打卡条件，请重新核对",
+        );
+      }
 
-      const updated = eligibleIds.length
-        ? await transaction.studentWorkflowStep.updateMany({
-            where: {
-              workflowStepId: stepId,
-              studentId: { in: eligibleIds },
-              status: StudentWorkflowStepStatus.pending,
-            },
-            data: {
-              status: StudentWorkflowStepStatus.completed,
-              completedAt: handledAt,
-              teacherId,
-              remark: null,
-              photoUrls: [],
-            },
-          })
-        : { count: 0 };
+      const updated = await transaction.studentWorkflowStep.updateMany({
+        where: {
+          workflowStepId: stepId,
+          studentId: { in: eligibleIds },
+          status: StudentWorkflowStepStatus.pending,
+        },
+        data: {
+          status: StudentWorkflowStepStatus.completed,
+          completedAt: handledAt,
+          teacherId,
+          remark: null,
+          photoUrls: [],
+        },
+      });
 
-      if (updated.count === 0 && eligibleIds.length > 0) {
-        throw new ConflictException("所选学生均已处理，请刷新流程");
+      if (
+        !updated.count ||
+        (requestedIds && updated.count !== requestedIds.length)
+      ) {
+        throw new ConflictException("所选学生中有人已处理，请刷新后重新核对");
       }
 
       if (safePhotoUrls.length > 0 || context.step.requirePhoto) {
@@ -564,6 +738,10 @@ export class StudentWorkflowService {
 
     const record = await this.prisma.$transaction(async (transaction) => {
       await this.lockStep(transaction, stepId);
+      await lockStudentDay(transaction, [studentId], context.date);
+      await assertCurrentClass(transaction, teacherId, context.classId, [
+        studentId,
+      ]);
       await this.assertNotAbsent(transaction, studentId, context.date);
       const update = await transaction.studentWorkflowStep.updateMany({
         where: {
@@ -630,7 +808,7 @@ export class StudentWorkflowService {
         class: { select: { teacherId: true } },
         steps: {
           where: { id: stepId },
-          select: { id: true, requirePhoto: true },
+          select: { id: true, requirePhoto: true, stepKey: true, name: true },
         },
       },
     });
@@ -708,7 +886,10 @@ export class StudentWorkflowService {
 
     const rows = sessions.flatMap((session) =>
       session.steps.flatMap((step) => {
-        const legacyChecked = step.checked && step.studentSteps.length === 0;
+        const legacyChecked =
+          step.checked &&
+          step.checkedAt !== null &&
+          step.studentSteps.length === 0;
         return (studentsByClass.get(session.classId) ?? []).map((student) => {
           const completed = legacyChecked && !absentIds.has(student.id);
           return {
@@ -733,9 +914,13 @@ export class StudentWorkflowService {
     }
   }
 
-  private async teacherSessionViews(sessionIds: string[], date: Date) {
+  private async teacherSessionViews(
+    sessionIds: string[],
+    date: Date,
+    teacherId: string,
+  ) {
     const sessions = await this.prisma.workflowSession.findMany({
-      where: { id: { in: sessionIds } },
+      where: { id: { in: sessionIds }, class: { teacherId } },
       orderBy: { createdAt: "asc" },
       select: {
         id: true,
@@ -744,7 +929,9 @@ export class StudentWorkflowService {
         templateId: true,
         date: true,
         status: true,
-        class: { select: { id: true, name: true } },
+        class: {
+          select: { id: true, name: true, campus: { select: { name: true } } },
+        },
         steps: {
           orderBy: { sortOrder: "asc" },
           select: {
@@ -768,8 +955,11 @@ export class StudentWorkflowService {
                 photoUrls: true,
                 remark: true,
                 teacherId: true,
+                followUp: true,
                 teacher: { select: { id: true, name: true } },
-                student: { select: { id: true, name: true, status: true } },
+                student: {
+                  select: { id: true, name: true, status: true, classId: true },
+                },
               },
             },
           },
@@ -816,18 +1006,26 @@ export class StudentWorkflowService {
 
     const views = sessions.map((session) => {
       const steps = session.steps.map((step) => {
-        const students = step.studentSteps.map((record) => ({
+        const currentRecords = step.studentSteps.filter(
+          (record) => record.student.classId === session.classId,
+        );
+        const students = currentRecords.map((record) => ({
           id: record.student.id,
           name: record.student.name,
           recordId: record.id,
           status: record.status,
-          effectiveStatus: absentIds.has(record.studentId)
-            ? "absent"
-            : record.status,
+          // A later absence cannot resolve a previously reported exception.
+          effectiveStatus:
+            absentIds.has(record.studentId) &&
+            record.status !== StudentWorkflowStepStatus.exception
+              ? "absent"
+              : record.status,
           completedAt: record.completedAt,
           photoUrls: record.photoUrls,
           remark: record.remark,
+          followUp: record.followUp,
           teacher: record.teacher,
+          isAbsent: absentIds.has(record.studentId),
           pickupStatus: this.pickupStatus(
             pickupByStudent.get(record.studentId) ?? [],
             absentIds.has(record.studentId),
@@ -839,8 +1037,8 @@ export class StudentWorkflowService {
               ?.happenedAt ?? null,
         }));
         const summary = this.summarize(students);
-        const checked = summary.pending === 0;
-        const last = step.studentSteps
+        const checked = summary.total > 0 && summary.pending === 0;
+        const last = currentRecords
           .filter(
             (record) =>
               !absentIds.has(record.studentId) &&
@@ -872,6 +1070,8 @@ export class StudentWorkflowService {
         }
         return {
           ...step,
+          studentSteps: currentRecords,
+          requiresInCare: requiresInCare(step),
           checked,
           checkedAt,
           studentSummary: summary,
@@ -996,7 +1196,7 @@ export class StudentWorkflowService {
   }
 
   private summarize(
-    items: Array<{ effectiveStatus: string }>,
+    items: Array<{ effectiveStatus: string; followUp?: unknown }>,
   ): Record<string, number> & { total: number } {
     const summary = {
       total: items.length,
@@ -1004,9 +1204,12 @@ export class StudentWorkflowService {
       completed: 0,
       skipped: 0,
       exception: 0,
+      pendingFollowUps: 0,
       absent: 0,
     };
     items.forEach((item) => {
+      if (item.effectiveStatus === "exception" && !item.followUp)
+        summary.pendingFollowUps++;
       const key = item.effectiveStatus as keyof typeof summary;
       if (key !== "total" && key in summary) summary[key] += 1;
     });

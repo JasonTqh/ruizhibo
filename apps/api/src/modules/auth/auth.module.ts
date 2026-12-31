@@ -17,6 +17,6 @@ import { RolesGuard } from "./roles.guard";
     RolesGuard,
     AdminLoginThrottleService,
   ],
-  exports: [AuthGuard, JwtService, RolesGuard],
+  exports: [AuthGuard, AuthService, JwtService, RolesGuard, AdminLoginThrottleService],
 })
 export class AuthModule {}

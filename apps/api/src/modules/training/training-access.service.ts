@@ -9,7 +9,7 @@ export class TrainingAccessService {
   async assertPermission(
     userId: string,
     permission: TrainingPermission,
-    campusId?: string,
+    campusId?: string | null,
   ) {
     const grant = await this.prisma.trainingPermissionGrant.findFirst({
       where: {
@@ -51,10 +51,10 @@ export class TrainingAccessService {
 
   async assertPracticalReviewer(input: {
     actorId: string;
-    campusId: string;
+    campusId: string | null;
     mentorId: string | null;
   }) {
-    if (input.mentorId === input.actorId) return;
+    if (input.campusId && input.mentorId === input.actorId) return;
     await this.assertPermission(
       input.actorId,
       TrainingPermission.practical_confirm,
@@ -77,7 +77,8 @@ export class TrainingAccessService {
     if (!teacher) throw new NotFoundException("教师不属于所选校区");
   }
 
-  async isCampusEnabled(campusId: string) {
+  async isCampusEnabled(campusId: string | null) {
+    if (campusId === null) return process.env.CENTRAL_TRAINING_ENABLED === "true";
     const flag = await this.prisma.trainingFeatureFlag.findUnique({
       where: { campusId },
       select: { enabled: true },
@@ -85,7 +86,7 @@ export class TrainingAccessService {
     return flag?.enabled ?? false;
   }
 
-  async assertCampusEnabled(campusId: string) {
+  async assertCampusEnabled(campusId: string | null) {
     if (!(await this.isCampusEnabled(campusId))) {
       throw new ForbiddenException("该校区暂未开放教师学院");
     }

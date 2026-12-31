@@ -1,3 +1,3 @@
 export default definePageConfig({
-  navigationBarTitleText: "通知与任务",
+  navigationBarTitleText: "家长通知",
 });

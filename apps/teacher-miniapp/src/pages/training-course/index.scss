@@ -8,3 +8,40 @@
 .course-quiz--locked{opacity:.7;}.course-quiz-lock{padding:24px;color:#7b8580;background:#f5f6f5;border-radius:12px;text-align:center;font-size:21px;}.course-question{margin-top:22px;padding-top:20px;border-top:1px solid #eae6df;}.course-question__title{font-size:22px;font-weight:750;line-height:1.55;}.course-option{display:flex;align-items:center;gap:12px;margin-top:11px;padding:14px;color:#44564f;background:#f7f8f7;border:1px solid #dde4e0;border-radius:12px;font-size:21px;}.course-option--selected{color:#24644f;background:#e4f3ec;border-color:#7db59f;}.course-option__key{display:flex;align-items:center;justify-content:center;width:34px;height:34px;background:#fff;border-radius:50%;font-weight:800;}.course-quiz-result{margin-top:14px;color:#9b4339;font-size:21px;text-align:center;}.course-quiz-result--pass{color:#287055;}
 .course-waiting{color:#775417;background:#fff2d7;border-color:#ead29f;font-size:20px;line-height:1.55;}.course-waiting--safety{color:#6e3f38;background:#fce9e5;border-color:#ebc6bf;}.course-waiting__title{margin-bottom:7px;font-size:24px;font-weight:800;}
 .course-practical-record{margin-top:14px;padding:18px;background:#f7f8f7;border:1px solid #e2e7e4;border-radius:14px;}.course-practical-record__header{display:flex;justify-content:space-between;color:#286b54;font-size:21px;font-weight:800;}.course-practical-record__meta,.course-practical-record__item,.course-practical-record__comment{display:block;margin-top:9px;color:#53635d;font-size:19px;line-height:1.5;}.course-practical-record__comment{padding-top:9px;border-top:1px solid #e2e7e4;color:#33463f;}
+.course-sync {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-top: 14px;
+  padding: 18px 22px;
+  color: #246a52;
+  background: #e8f4ec;
+  border-radius: 12px;
+  font-size: 22px;
+  line-height: 1.55;
+}
+.course-sync--pending {
+  color: #824615;
+  background: #fff1d9;
+}
+.course-sync button {
+  flex: none;
+  margin: 0;
+  padding: 12px 16px;
+  color: #824615;
+  font-size: 22px;
+  line-height: 1.5;
+  background: #fff;
+}
+.course-quiz-balance {
+  display: block;
+  margin-bottom: 15px;
+  color: #39564a;
+  font-size: 22px;
+}
+.course-quiz-submit[disabled],
+.course-complete-button[disabled] {
+  color: #597066;
+  background: #e2ebe6;
+  border-color: #e2ebe6;
+}

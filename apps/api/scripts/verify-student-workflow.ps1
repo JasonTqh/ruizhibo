@@ -235,6 +235,18 @@ try {
     throw "Could not create student-workflow absence fixture: $fixtureOutput"
   }
 
+  Write-Step "On-site batches must reject a pending student before arrival"
+  $onSite = @($regularSteps | Where-Object { $_.requiresInCare }) | Select-Object -First 1
+  Assert-True ($null -ne $onSite) "Expected an on-site activity"
+  Invoke-Api -Method "POST" -Path "/teacher/workflow/$($sessionA.id)/steps/$($onSite.id)/batch-complete" -Token $teacherAToken -Body @{
+    studentIds = @($students.a.id)
+  } -ExpectedStatus 409 | Out-Null
+  foreach ($label in @("a", "b", "c", "d", "f", "g", "h")) {
+    Invoke-Api -Method "POST" -Path "/teacher/pickup/students/$($students[$label].id)/arrived" -Token $teacherAToken -Body @{
+      arrivalMethod = "self_arrived"
+    } -ExpectedStatus 201 | Out-Null
+  }
+
   Write-Step "Cases 2-3: completing one student while the class step remains unchecked"
   $completeAPath = "/teacher/workflow/$($sessionA.id)/steps/$($step1.id)/students/$($students.a.id)/complete"
   $completedA = Invoke-Api -Method "POST" -Path $completeAPath -Token $teacherAToken -Body @{
@@ -282,6 +294,19 @@ try {
   Assert-True ($step1View.studentSummary.skipped -eq 1) "Case 4 skipped count is incorrect"
   Assert-True ($step1View.studentSummary.exception -eq 1) "Case 4 exception count is incorrect"
   Assert-True ($step1View.studentSummary.absent -eq 1) "Case 4 did not dynamically expose absence"
+  Assert-True ($step1View.studentSummary.pendingFollowUps -eq 1) "Checked step hid an unresolved exception"
+  $beforeFollowUp = Get-StudentFromStep -Step $step1View -StudentId $students.d.id
+  $followPath = "/teacher/workflow/$($sessionA.id)/steps/$($step1.id)/students/$($students.d.id)/follow-up"
+  Invoke-Api -Method "POST" -Path $followPath -Token $teacherBToken -Body @{ result = "Not my student" } -ExpectedStatus 403 | Out-Null
+  Invoke-Api -Method "POST" -Path $followPath -Token $teacherAToken -Body @{ result = "Parent contacted" } -ExpectedStatus 201 | Out-Null
+  Invoke-Api -Method "POST" -Path $followPath -Token $teacherAToken -Body @{ result = "Duplicate" } -ExpectedStatus 409 | Out-Null
+  $sessionA = Get-IsolatedSession -Token $teacherAToken -ClassId $classA.Body.data.id
+  $step1View = Get-StepFromSession -Session $sessionA -StepId $step1.id
+  $afterFollowUp = Get-StudentFromStep -Step $step1View -StudentId $students.d.id
+  Assert-True ($step1View.checked -and $step1View.studentSummary.pendingFollowUps -eq 0) "Follow-up did not close independently"
+  Assert-True ($afterFollowUp.status -eq "exception" -and $afterFollowUp.remark -eq $beforeFollowUp.remark) "Follow-up changed original exception"
+  Assert-True ($afterFollowUp.completedAt -eq $beforeFollowUp.completedAt -and $afterFollowUp.teacher.id -eq $beforeFollowUp.teacher.id) "Follow-up replaced original handler details"
+  Assert-True ($afterFollowUp.followUp.result -eq "Parent contacted" -and $afterFollowUp.followUp.teacherId -eq $teacherA.Body.data.id -and $null -ne $afterFollowUp.followUp.createdAt) "Missing follow-up details"
 
   Write-Step "Cases 13-16: personal image policy and selected-student batch completion"
   $step2APath = "/teacher/workflow/$($sessionA.id)/steps/$($step2.id)/students/$($students.a.id)/complete"

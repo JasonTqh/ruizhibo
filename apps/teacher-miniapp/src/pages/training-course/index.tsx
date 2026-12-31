@@ -26,6 +26,11 @@ export default function TrainingCoursePage() {
   const [answers, setAnswers] = useState({});
   const [rate, setRate] = useState(1);
   const [quizResult, setQuizResult] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [syncState, setSyncState] = useState("idle");
+  const syncRef = useRef(null);
+  const switchingRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const sessionRef = useRef(null);
@@ -54,6 +59,14 @@ export default function TrainingCoursePage() {
         { timeout: 15000 },
       );
       setDetail(next);
+      setQuizResult(null);
+      if (
+        !isLearnableAssignment(next.assignmentStatus) ||
+        !isLearnableStatus(next.course.status)
+      ) {
+        sessionRef.current = null;
+        setSyncState("idle");
+      }
       const chapters = next.course.snapshot.chapters || [];
       const progress = next.course.attempt.chapterProgress || [];
       const firstIncomplete = chapters.findIndex(
@@ -103,7 +116,7 @@ export default function TrainingCoursePage() {
   }
 
   async function activateChapter(source, index) {
-    await sendHeartbeat(true).catch(() => undefined);
+    await sendHeartbeat(true);
     const chapter = source.course.snapshot.chapters[index];
     if (!chapter) return;
     if (
@@ -125,7 +138,12 @@ export default function TrainingCoursePage() {
       {
         method: "POST",
         timeout: 15000,
-        data: { clientSessionId, chapterKey: chapter.key, kind, snapshotId: source.course.snapshotId },
+        data: {
+          clientSessionId,
+          chapterKey: chapter.key,
+          kind,
+          snapshotId: source.course.snapshotId,
+        },
       },
     );
     sessionRef.current = {
@@ -134,6 +152,7 @@ export default function TrainingCoursePage() {
       kind,
       chapterKey: chapter.key,
     };
+    setSyncState("idle");
     videoPositionRef.current = Number(progress?.videoPositionSeconds || 0);
     lastSentPositionRef.current = videoPositionRef.current;
     videoDurationRef.current = Number(
@@ -147,6 +166,26 @@ export default function TrainingCoursePage() {
   async function sendHeartbeat(ended = false) {
     const session = sessionRef.current;
     if (!session) return;
+    if (syncRef.current) {
+      // 定时器、暂停、切换章节可能相邻触发。先等旧回执，避免重复计算同一片段。
+      if (!ended) return syncRef.current;
+      await syncRef.current;
+      if (session !== sessionRef.current) return;
+    }
+    setSyncState("syncing");
+    const sync = syncProgress(session, ended);
+    syncRef.current = sync;
+    try {
+      await sync;
+    } catch (cause) {
+      if (session === sessionRef.current) setSyncState("pending");
+      throw cause;
+    } finally {
+      if (syncRef.current === sync) syncRef.current = null;
+    }
+  }
+
+  async function syncProgress(session, ended) {
     const active = Date.now() - lastInteractionRef.current < 5 * 60 * 1000;
     const data = {
       clientSessionId: session.clientSessionId,
@@ -161,24 +200,81 @@ export default function TrainingCoursePage() {
       data.watchedTo = videoPositionRef.current;
       data.playbackRate = rateRef.current;
     }
-    await teacherRequest("/teacher/training/study/heartbeat", {
+    const receipt = await teacherRequest("/teacher/training/study/heartbeat", {
       method: "POST",
       data,
       timeout: 15000,
     });
-    lastSentPositionRef.current = videoPositionRef.current;
-    if (ended) sessionRef.current = null;
+    if (session !== sessionRef.current) return;
+    const ack = receipt.progress;
+    if (!ack) {
+      // 旧版接口或已结束的会话只返回会话时长，不能视为本门课累计时长。
+      if (ended || receipt.updatedSession?.isActive === false)
+        sessionRef.current = null;
+      await load(false);
+      setSyncState("idle");
+      return;
+    }
+    if (data.videoPositionSeconds != null) {
+      lastSentPositionRef.current = data.videoPositionSeconds;
+    }
+    setDetail((previous) => {
+      if (
+        !previous ||
+        previous.course.attempt.attemptNumber !== ack.attemptNumber
+      )
+        return previous;
+      const { course } = previous;
+      const { attempt } = course;
+      const saved = ack.chapterProgress.find(
+        (item) => item.chapterKey === session.chapterKey,
+      );
+      const chapterProgress = saved
+        ? [
+            ...attempt.chapterProgress.filter(
+              (item) => item.chapterKey !== session.chapterKey,
+            ),
+            saved,
+          ]
+        : attempt.chapterProgress;
+      return {
+        ...previous,
+        course: {
+          ...course,
+          status: ack.assignmentCourse.status,
+          attempt: {
+            ...attempt,
+            accumulatedSeconds: ack.accumulatedSeconds,
+            chapterProgress,
+          },
+        },
+      };
+    });
+    setSyncState("saved");
+    if (ended || !isLearnableStatus(ack.assignmentCourse.status))
+      sessionRef.current = null;
+  }
+
+  function backgroundSync(ended = false) {
+    // 错误由 sendHeartbeat 显示为待同步，自动和手动重试共用同一个会话。
+    void sendHeartbeat(ended).catch(() => undefined);
   }
 
   async function changeChapter(index) {
-    if (!detail || index === chapterIndex) return;
-    setChapterIndex(index);
-    await activateChapter(detail, index).catch((cause) =>
+    if (!detail || index === chapterIndex || switchingRef.current) return;
+    switchingRef.current = true;
+    try {
+      await activateChapter(detail, index);
+      setChapterIndex(index);
+    } catch (cause) {
       Taro.showToast({
         title: errorMessage(cause, "章节打开失败"),
         icon: "none",
-      }),
-    );
+      });
+      if (!sessionRef.current) setError("章节打开失败，请重新加载课程");
+    } finally {
+      switchingRef.current = false;
+    }
   }
 
   async function completeChapter() {
@@ -190,7 +286,10 @@ export default function TrainingCoursePage() {
         `/teacher/training/courses/${encodeURIComponent(courseIdRef.current || courseId)}/chapters/complete`,
         {
           method: "POST",
-          data: { chapterKey: chapter.key, snapshotId: detail.course.snapshotId },
+          data: {
+            chapterKey: chapter.key,
+            snapshotId: detail.course.snapshotId,
+          },
         },
       );
       Taro.showToast({ title: "本节已完成", icon: "success" });
@@ -210,11 +309,13 @@ export default function TrainingCoursePage() {
 
   async function submitQuiz() {
     const quiz = detail?.course.snapshot.quiz;
-    if (!quiz) return;
+    if (!quiz || submittingRef.current || !canSubmitQuiz) return;
     if (quiz.questions.some((question) => !answers[question.id]?.length)) {
       Taro.showToast({ title: "请完成全部题目", icon: "none" });
       return;
     }
+    submittingRef.current = true;
+    setSubmitting(true);
     try {
       const result = await teacherRequest(
         `/teacher/training/courses/${encodeURIComponent(courseIdRef.current || courseId)}/quiz`,
@@ -241,6 +342,11 @@ export default function TrainingCoursePage() {
         title: errorMessage(cause, "测验提交失败"),
         icon: "none",
       });
+      // 回执丢失时也可能已经扣次。重新读取服务端结果后再允许下一次提交。
+      await load(false);
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   }
 
@@ -285,14 +391,13 @@ export default function TrainingCoursePage() {
       .forEach((media) =>
         Taro.createVideoContext(`training-video-${media.id}`).pause(),
       );
-    void sendHeartbeat(false);
+    backgroundSync();
   });
-  useUnload(() => void sendHeartbeat(true));
+  useUnload(() => backgroundSync(true));
   useEffect(() => {
-    const timer = setInterval(
-      () => void sendHeartbeat(false).catch(() => undefined),
-      15_000,
-    );
+    const timer = setInterval(() => {
+      if (visibleRef.current) backgroundSync();
+    }, 15_000);
     return () => clearInterval(timer);
   }, []);
 
@@ -319,6 +424,32 @@ export default function TrainingCoursePage() {
       (p) => p.chapterKey === item.key && p.completedAt,
     ),
   );
+  const passed = Boolean(
+    quizResult?.passed ||
+    course.attempt.quizPassed ||
+    course.attempt.latestQuiz?.passed,
+  );
+  const remaining =
+    quizResult?.attemptsRemaining ??
+    course.attempt.attemptsRemaining ??
+    (snapshot.quiz?.maxAttempts == null
+      ? null
+      : Math.max(
+          0,
+          snapshot.quiz.maxAttempts - (course.attempt.quizAttemptCount || 0),
+        ));
+  const learnable =
+    isLearnableAssignment(detail.assignmentStatus) &&
+    isLearnableStatus(course.status);
+  const canSubmitQuiz =
+    allChaptersDone &&
+    learnable &&
+    remaining !== 0 &&
+    !passed &&
+    !loading &&
+    !error &&
+    !submitting &&
+    syncState !== "pending";
   const timePercent = snapshot.course.minimumMinutes
     ? Math.min(
         100,
@@ -345,8 +476,9 @@ export default function TrainingCoursePage() {
       ) : null}
       <View className="course-header">
         <Text className="course-header__category">
-          {courseCategoryLabels[snapshot.course.category] || snapshot.course.category} ·{" "}
-          {courseLabels[course.status] || course.status}
+          {courseCategoryLabels[snapshot.course.category] ||
+            snapshot.course.category}{" "}
+          · {courseLabels[course.status] || course.status}
         </Text>
         <Text className="course-header__title">{snapshot.course.name}</Text>
         <Text className="course-header__summary">
@@ -367,6 +499,27 @@ export default function TrainingCoursePage() {
           <View style={{ width: `${timePercent}%` }} />
         </View>
       </View>
+
+      {syncState !== "idle" ? (
+        <View
+          className={
+            syncState === "pending"
+              ? "course-sync course-sync--pending"
+              : "course-sync"
+          }
+        >
+          <Text>
+            {syncState === "pending"
+              ? "进度待同步，当前仅显示上次确认的学时和观看进度。"
+              : syncState === "syncing"
+                ? "正在同步学习进度…"
+                : "学习进度已同步"}
+          </Text>
+          {syncState === "pending" ? (
+            <Button onClick={() => backgroundSync()}>重新同步</Button>
+          ) : null}
+        </View>
+      ) : null}
 
       <View className="course-chapter-tabs">
         {snapshot.chapters.map((item, index) => {
@@ -421,13 +574,13 @@ export default function TrainingCoursePage() {
                   onPlay={() => {
                     lastInteractionRef.current = Date.now();
                   }}
-                  onPause={() => void sendHeartbeat(false)}
+                  onPause={() => backgroundSync()}
                   onTimeUpdate={(event) => {
                     videoPositionRef.current = event.detail.currentTime;
                     videoDurationRef.current = event.detail.duration;
                     lastInteractionRef.current = Date.now();
                   }}
-                  onEnded={() => void sendHeartbeat(false)}
+                  onEnded={() => backgroundSync()}
                 />
                 <View className="course-rate-row">
                   <Text>播放速度</Text>
@@ -454,7 +607,13 @@ export default function TrainingCoursePage() {
           )}
           <Button
             className="course-complete-button"
-            disabled={Boolean(progress?.completedAt)}
+            disabled={
+              Boolean(progress?.completedAt) ||
+              !learnable ||
+              loading ||
+              Boolean(error) ||
+              syncState === "pending"
+            }
             onClick={completeChapter}
           >
             {progress?.completedAt ? "本节已完成" : "完成本节"}
@@ -473,7 +632,7 @@ export default function TrainingCoursePage() {
           label={`最低学习时长 ${formatDuration(course.attempt.accumulatedSeconds)} / ${snapshot.course.minimumMinutes} 分钟`}
         />
         <Requirement
-          ok={Boolean(course.attempt.latestQuiz?.passed)}
+          ok={passed}
           neutral={!snapshot.quiz}
           label={
             snapshot.quiz
@@ -535,6 +694,15 @@ export default function TrainingCoursePage() {
           className={`course-quiz${allChaptersDone ? "" : " course-quiz--locked"}`}
         >
           <Text className="course-section-title">课后测验</Text>
+          <Text className="course-quiz-balance">
+            {passed
+              ? "测验已通过，无需再次提交"
+              : remaining === null
+                ? "本轮不限作答次数"
+                : remaining === 0
+                  ? "本轮测验次数已用尽，请联系培训负责人"
+                  : `本轮测验剩余 ${remaining} 次`}
+          </Text>
           {!allChaptersDone ? (
             <Text className="course-quiz-lock">完成全部章节后开放测验</Text>
           ) : (
@@ -560,8 +728,19 @@ export default function TrainingCoursePage() {
             ))
           )}
           {allChaptersDone ? (
-            <Button className="course-quiz-submit" onClick={submitQuiz}>
-              提交测验
+            <Button
+              className="course-quiz-submit"
+              disabled={!canSubmitQuiz}
+              loading={submitting}
+              onClick={submitQuiz}
+            >
+              {passed
+                ? "已通过"
+                : remaining === 0
+                  ? "次数已用尽"
+                  : submitting
+                    ? "提交中…"
+                    : "提交测验"}
             </Button>
           ) : null}
           {quizResult ? (

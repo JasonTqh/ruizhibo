@@ -264,7 +264,8 @@ export default function SupervisionPanel({ onContext, refreshKey }) {
                           { className: "supervision-meta" },
                           item.teachingCompleted
                             ? "已补齐教学记录"
-                            : "待补齐教学记录",
+                            : item.status === "archived" ? "已归档"
+                            : item.taughtAt ? "待补齐教学记录" : "待授课",
                         )
                       : null,
                     h(

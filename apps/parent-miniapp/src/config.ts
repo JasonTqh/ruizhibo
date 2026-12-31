@@ -1,5 +1,5 @@
 // @ts-nocheck
-const DEFAULT_API_BASE_URL = "http://localhost:3000/api";
+const DEFAULT_API_BASE_URL = "https://api.ruizhibo.com/api";
 
 export const API_BASE_URL = normalizeApiBaseUrl(
   process.env.TARO_APP_API_BASE_URL,

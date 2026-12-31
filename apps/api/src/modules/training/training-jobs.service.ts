@@ -108,7 +108,11 @@ export class TrainingJobsService implements OnModuleInit, OnModuleDestroy {
           where: {
             permission: TrainingPermission.training_manage,
             isActive: true,
-            scopeKey: { in: ["GLOBAL", assignment.campusId] },
+            scopeKey: {
+              in: assignment.campusId
+                ? ["GLOBAL", assignment.campusId]
+                : ["GLOBAL"],
+            },
           },
           select: { userId: true },
         });
@@ -134,6 +138,7 @@ export class TrainingJobsService implements OnModuleInit, OnModuleDestroy {
 
   private async processSafety(now: Date) {
     const credentials = await this.prisma.trainingSafetyCredential.findMany({
+      include: { teacher: { select: { legacyTeacherAccess: true, employmentStatus: true, status: true } } },
       where: {
         validUntil: { not: null },
         status: {
@@ -146,6 +151,7 @@ export class TrainingJobsService implements OnModuleInit, OnModuleDestroy {
       },
     });
     for (const credential of credentials) {
+      if (credential.teacher.status === "disabled" || credential.teacher.employmentStatus === "resigned") continue;
       const nextStatus = deriveSafetyStatus({
         now,
         validUntil: credential.validUntil,
@@ -154,6 +160,15 @@ export class TrainingJobsService implements OnModuleInit, OnModuleDestroy {
         await this.prisma.trainingSafetyCredential.update({
           where: { id: credential.id },
           data: { status: nextStatus },
+        });
+      }
+      if (nextStatus === TrainingSafetyStatus.retraining_required) {
+        await this.prisma.teacherOnboarding.updateMany({
+          where: {
+            teacherId: credential.teacherId,
+            stage: { in: ["qualified", "on_duty"] },
+          },
+          data: { stage: "suspended" },
         });
       }
       if (
@@ -192,7 +207,8 @@ export class TrainingJobsService implements OnModuleInit, OnModuleDestroy {
             });
         const hasCurrentRetraining =
           Boolean(retraining) ||
-          (activeAssignment?.type === TrainingAssignmentType.safety_retraining &&
+          (activeAssignment?.type ===
+            TrainingAssignmentType.safety_retraining &&
             activeAssignment.sourceAssignmentId === source?.id);
         const notificationType =
           nextStatus === TrainingSafetyStatus.expiring
@@ -203,7 +219,9 @@ export class TrainingJobsService implements OnModuleInit, OnModuleDestroy {
             ? "安全培训即将到期"
             : "安全培训需要复训";
         const notificationContent = hasCurrentRetraining
-          ? "系统已生成安全复训任务；逾期不会限制其他业务功能。"
+          ? credential.teacher.legacyTeacherAccess
+            ? "系统已生成安全复训任务；逾期不会限制其他业务功能。"
+            : "系统已生成安全复训任务；资格到期后暂停学生业务，请完成复训并联系管理员恢复岗位。"
           : "当前已有其他有效培训任务；任务处理完成后系统会继续尝试生成安全复训。";
         await this.prisma.trainingNotification.upsert({
           where: {
@@ -239,7 +257,9 @@ export class TrainingJobsService implements OnModuleInit, OnModuleDestroy {
 }
 
 function jobIntervalMs() {
-  const configured = Number(process.env.TRAINING_JOB_INTERVAL_MS ?? 15 * 60 * 1000);
+  const configured = Number(
+    process.env.TRAINING_JOB_INTERVAL_MS ?? 15 * 60 * 1000,
+  );
   return Number.isFinite(configured) && configured >= 60_000
     ? Math.floor(configured)
     : 15 * 60 * 1000;

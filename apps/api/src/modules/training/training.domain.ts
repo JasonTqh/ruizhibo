@@ -204,12 +204,7 @@ export function canTransitionCourse(
 }
 
 export function isCourseProgressComplete(status: TrainingCourseStatus) {
-  const completeStatuses: TrainingCourseStatus[] = [
-    TrainingCourseStatus.completed,
-    TrainingCourseStatus.exempted,
-    TrainingCourseStatus.awaiting_safety,
-  ];
-  return completeStatuses.includes(status);
+  return status === TrainingCourseStatus.completed;
 }
 
 function normalizeAnswer(values: string[]) {

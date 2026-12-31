@@ -1,9 +1,16 @@
 import {
   CanActivate,
+  ForbiddenException,
   ExecutionContext,
   Injectable,
   UnauthorizedException,
 } from "@nestjs/common";
+import { Reflector } from "@nestjs/core";
+import {
+  PREHIRE_ACCESS,
+  canAccessTeacherBusiness,
+  teacherDutyInclude,
+} from "./teacher-duty";
 import { UserStatus } from "@prisma/client";
 import type { Request } from "express";
 import { PrismaService } from "../prisma/prisma.service";
@@ -20,6 +27,7 @@ export class AuthGuard implements CanActivate {
   constructor(
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
+    private readonly reflector: Reflector,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -29,13 +37,7 @@ export class AuthGuard implements CanActivate {
 
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
-      select: {
-        id: true,
-        role: true,
-        name: true,
-        phone: true,
-        status: true,
-      },
+      include: teacherDutyInclude,
     });
 
     if (
@@ -45,6 +47,19 @@ export class AuthGuard implements CanActivate {
     ) {
       throw new UnauthorizedException(
         "User is not allowed to access this resource",
+      );
+    }
+
+    if (
+      user.role === "teacher" &&
+      !this.reflector.getAllAndOverride<boolean>(PREHIRE_ACCESS, [
+        context.getHandler(),
+        context.getClass(),
+      ]) &&
+      !canAccessTeacherBusiness(user)
+    ) {
+      throw new ForbiddenException(
+        "尚未取得正式上岗权限，仅可访问个人培训及入职信息",
       );
     }
 

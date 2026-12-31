@@ -25,6 +25,8 @@ import {
   CreateAuthorizedPickupPersonDto,
   UpdateAuthorizedPickupPersonDto,
 } from "./dto/authorized-pickup-person.dto";
+import { CheckoutResultDto } from "./dto/checkout-result.dto";
+import { lockStudentDay } from "./student-day-lock";
 import { BatchPickupDto } from "./dto/batch-pickup.dto";
 import { LeaveStudentDto } from "./dto/leave-student.dto";
 import { ArriveStudentDto, PickupEventDto } from "./dto/pickup-event.dto";
@@ -58,6 +60,7 @@ type TeacherStudent = {
 };
 
 type PickupFactInput = {
+  checkoutOperationId?: string;
   type: PickupEventType;
   arrivalMethod?: PickupArrivalMethod;
   studentGuardianId?: string;
@@ -208,6 +211,7 @@ export class PickupService {
 
     return {
       data: {
+        teacherId,
         date: businessDateKey(serviceDate),
         summary: {
           total: students.length,
@@ -282,23 +286,160 @@ export class PickupService {
     });
   }
 
-  async leftCenter(teacherId: string, studentId: string, dto: LeaveStudentDto) {
-    const student = await this.assertTeacherStudent(teacherId, studentId);
-    await this.assertNotAbsentToday(studentId);
-    const existing = await this.todayRecordTypes(studentId);
-    if (!existing.has(PickupEventType.arrived_at_center)) {
-      throw new BadRequestException("学生尚未到店，不能办理离店");
-    }
-    if (existing.has(PickupEventType.left_center)) {
-      throw new ConflictException("该学生今天已经办理离店");
-    }
-
-    const handoff = await this.resolveHandoff(studentId, dto);
-    return this.createFact(teacherId, student, {
-      type: PickupEventType.left_center,
-      ...handoff,
-      remark: this.clean(dto.remark),
+  // The workflow holds the step, student-day and current-class locks in tx.
+  async confirmArrivalInTransaction(
+    tx: Prisma.TransactionClient,
+    teacherId: string,
+    studentId: string,
+    classId: string,
+    serviceDate: Date,
+  ) {
+    const student = await this.assertTeacherStudent(teacherId, studentId, tx);
+    const events = await tx.pickupRecord.findMany({
+      where: { studentId, serviceDate },
+      select: { type: true, classId: true, campusId: true, happenedAt: true },
     });
+    const happenedAt = new Date();
+    if (
+      student.classId !== classId ||
+      chinaBusinessDate(happenedAt).getTime() !== serviceDate.getTime() ||
+      this.deriveStudentStatus(events, false) !== "picked_up" ||
+      events.some(
+        (event) =>
+          event.classId !== classId ||
+          event.campusId !== student.class.campusId ||
+          event.happenedAt > happenedAt,
+      )
+    ) {
+      throw new ConflictException("接送状态或班级已变化，请刷新后重新核对");
+    }
+    try {
+      return await this.createFactInTransaction(
+        tx,
+        teacherId,
+        student,
+        {
+          type: PickupEventType.arrived_at_center,
+          arrivalMethod: PickupArrivalMethod.teacher_pickup,
+        },
+        happenedAt,
+        serviceDate,
+      );
+    } catch (error) {
+      this.rethrowPickupWriteError(error);
+    }
+  }
+
+  async checkoutResult(
+    teacherId: string,
+    studentId: string,
+    query: CheckoutResultDto,
+  ) {
+    const serviceDate = parseBusinessDate(query.date);
+    if (!serviceDate) throw new BadRequestException("业务日期无效");
+    return this.prisma.$transaction(async (tx) => {
+      // Wait for any in-flight checkout. A query may refer to a previous day.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${studentId + ":" + query.date}, 0))`;
+      const student = await this.assertTeacherStudent(teacherId, studentId, tx);
+      if (query.classId !== student.classId)
+        throw new NotFoundException("学生已转班，请重新核对");
+      const record = await tx.pickupRecord.findFirst({
+        where: {
+          studentId,
+          serviceDate,
+          classId: query.classId,
+          type: PickupEventType.left_center,
+        },
+        select: {
+          id: true,
+          checkoutOperationId: true,
+          happenedAt: true,
+          pickupPersonNameSnapshot: true,
+          relationshipSnapshot: true,
+          teacher: { select: { id: true, name: true } },
+        },
+      });
+      if (!record) return { data: { status: "missing", record: null } };
+      const { checkoutOperationId, ...receipt } = record;
+      const matched =
+        checkoutOperationId === query.operationId &&
+        record.teacher.id === teacherId;
+      return {
+        data: { status: matched ? "confirmed" : "other", record: receipt },
+      };
+    });
+  }
+
+  async leftCenter(teacherId: string, studentId: string, dto: LeaveStudentDto) {
+    const fields = [dto.operationId, dto.classId, dto.date];
+    if (fields.some((v) => v !== undefined) && !fields.every(Boolean)) {
+      throw new BadRequestException("请同时提供操作编号、班级与业务日期");
+    }
+    const serviceDate = chinaBusinessDate();
+    if (dto.date && dto.date !== businessDateKey(serviceDate)) {
+      throw new ConflictException("业务日期已变化，请查询原结果并刷新今日名单");
+    }
+    try {
+      const record = await this.prisma.$transaction(async (tx) => {
+        await lockStudentDay(tx, [studentId], serviceDate);
+        const student = await this.assertTeacherStudent(
+          teacherId,
+          studentId,
+          tx,
+        );
+        if (dto.classId && dto.classId !== student.classId) {
+          throw new ConflictException("班级已变化，请重新核对");
+        }
+        const previous = await tx.pickupRecord.findMany({
+          where: { studentId, serviceDate },
+          include: PICKUP_RECORD_INCLUDE,
+        });
+        const left = previous.find(
+          (item) => item.type === PickupEventType.left_center,
+        );
+        if (left) {
+          if (
+            dto.operationId &&
+            dto.operationId === left.checkoutOperationId &&
+            teacherId === left.teacherId &&
+            left.classId === student.classId &&
+            this.sameHandoff(left, dto)
+          )
+            return left;
+          throw new ConflictException("该学生今天已经办理离店");
+        }
+        if (
+          !previous.some(
+            (item) =>
+              item.type === PickupEventType.arrived_at_center &&
+              item.campusId === student.class.campusId,
+          )
+        ) {
+          throw new BadRequestException("学生尚未在本校区登记到店，不能办理离店");
+        }
+        const handoff = await this.resolveHandoff(tx, studentId, dto);
+        const happenedAt = new Date();
+        if (chinaBusinessDate(happenedAt).getTime() !== serviceDate.getTime()) {
+          throw new ConflictException("业务日期已变化，请刷新后重新核对");
+        }
+        return this.createFactInTransaction(
+          tx,
+          teacherId,
+          student,
+          {
+            type: PickupEventType.left_center,
+            ...handoff,
+            checkoutOperationId: dto.operationId,
+            remark: this.clean(dto.remark),
+          },
+          happenedAt,
+          serviceDate,
+        );
+      });
+      return { data: record };
+    } catch (error) {
+      this.rethrowPickupWriteError(error);
+    }
   }
 
   async batchPickedUpFromSchool(teacherId: string, dto: BatchPickupDto) {
@@ -603,6 +744,7 @@ export class PickupService {
 
     try {
       const items = await this.prisma.$transaction(async (transaction) => {
+        await lockStudentDay(transaction, studentIds, serviceDate);
         const created: PickupRecordView[] = [];
         for (const student of students) {
           created.push(
@@ -796,7 +938,34 @@ export class PickupService {
     };
   }
 
-  private async resolveHandoff(studentId: string, dto: LeaveStudentDto) {
+  // A retry can acknowledge its own handoff, never a newly selected person.
+  private sameHandoff(record: PickupRecordView, dto: LeaveStudentDto) {
+    if (record.status !== (dto.status ?? PickupHandoffStatus.normal))
+      return false;
+    if (dto.pickupPersonType === "guardian") {
+      return (
+        !!dto.pickupPersonId && dto.pickupPersonId === record.studentGuardianId
+      );
+    }
+    if (dto.pickupPersonType === "authorized_person") {
+      return (
+        !!dto.pickupPersonId && dto.pickupPersonId === record.pickupPersonId
+      );
+    }
+    return (
+      !record.studentGuardianId &&
+      !record.pickupPersonId &&
+      record.pickupPersonNameSnapshot === this.clean(dto.temporaryName) &&
+      record.phoneSnapshot === this.clean(dto.temporaryPhone) &&
+      record.relationshipSnapshot === dto.temporaryRelationship
+    );
+  }
+
+  private async resolveHandoff(
+    tx: Prisma.TransactionClient,
+    studentId: string,
+    dto: LeaveStudentDto,
+  ) {
     const status = dto.status ?? PickupHandoffStatus.normal;
     let studentGuardianId: string | undefined;
     let pickupPersonId: string | undefined;
@@ -812,7 +981,9 @@ export class PickupService {
         throw new BadRequestException("临时接送人不能引用已有授权接送人");
       }
       if (dto.pickupPersonType === "guardian") {
-        const guardian = await this.prisma.studentGuardian.findFirst({
+        await tx.$queryRaw`SELECT g."id" FROM "StudentGuardian" g JOIN "User" p ON p."id" = g."parentId"
+          WHERE g."id" = ${dto.pickupPersonId} AND g."studentId" = ${studentId} FOR SHARE OF g, p`;
+        const guardian = await tx.studentGuardian.findFirst({
           where: {
             id: dto.pickupPersonId,
             studentId,
@@ -830,7 +1001,9 @@ export class PickupService {
         relationshipSnapshot = guardian.relation;
         phoneSnapshot = guardian.parent.phone ?? undefined;
       } else {
-        const person = await this.prisma.authorizedPickupPerson.findFirst({
+        await tx.$queryRaw`SELECT "id" FROM "AuthorizedPickupPerson"
+          WHERE "id" = ${dto.pickupPersonId} AND "studentId" = ${studentId} FOR SHARE`;
+        const person = await tx.authorizedPickupPerson.findFirst({
           where: { id: dto.pickupPersonId, studentId, isActive: true },
         });
         if (!person) {
@@ -886,8 +1059,16 @@ export class PickupService {
     };
   }
 
-  private async assertTeacherStudent(teacherId: string, studentId: string) {
-    const student = await this.prisma.student.findFirst({
+  private async assertTeacherStudent(
+    teacherId: string,
+    studentId: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    if (tx) {
+      await tx.$queryRaw`SELECT s."id" FROM "Student" s JOIN "Class" c ON c."id" = s."classId"
+        WHERE s."id" = ${studentId} AND c."teacherId" = ${teacherId} FOR SHARE OF s, c`;
+    }
+    const student = await (tx ?? this.prisma).student.findFirst({
       where: {
         id: studentId,
         status: StudentStatus.active,
@@ -1070,8 +1251,9 @@ export class PickupService {
   }
 
   private parentRecord(record: PickupRecordView) {
+    const { checkoutOperationId: _operation, ...event } = record;
     return {
-      ...record,
+      ...event,
       phoneSnapshot: this.maskPhone(record.phoneSnapshot),
     };
   }

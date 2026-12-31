@@ -29,6 +29,8 @@ async function wechatLogin() {
   if (result.status === "authenticated") {
     saveToken(result.token);
     Taro.removeStorageSync(BINDING_TOKEN_KEY);
+    Taro.removeStorageSync("teacherRegistrationProof");
+    Taro.removeStorageSync("teacherInvitation");
     return result.token;
   }
   if (result.status === "binding_required" && result.bindingToken) {
@@ -50,6 +52,45 @@ export async function bindTeacherWechatPhone(phoneCode) {
   }
   saveToken(result.token);
   Taro.removeStorageSync(BINDING_TOKEN_KEY);
+  Taro.removeStorageSync("teacherRegistrationProof");
+  Taro.removeStorageSync("teacherInvitation");
+  return result;
+}
+
+export async function teacherRegistrationConfig() {
+  return publicRequest("/auth/teacher-registration-config", {
+    method: "GET",
+    timeout: 15000,
+  });
+}
+export async function registerTeacher(phoneCode, invitationToken, name) {
+  let registrationToken = Taro.getStorageSync("teacherRegistrationProof");
+  if (!registrationToken) {
+    const verified = await publicRequest("/auth/teacher-registration-phone", {
+      method: "POST",
+      data: {
+        bindingToken: Taro.getStorageSync(BINDING_TOKEN_KEY),
+        phoneCode,
+      },
+    });
+    registrationToken = verified.registrationToken;
+    Taro.setStorageSync("teacherRegistrationProof", registrationToken);
+  }
+  let result;
+  try {
+    result = await publicRequest("/auth/teacher-register", {
+      method: "POST",
+      data: { registrationToken, invitationToken, name },
+    });
+  } catch (error) {
+    if (error.statusCode === 401)
+      Taro.removeStorageSync("teacherRegistrationProof");
+    throw error;
+  }
+  saveToken(result.token);
+  Taro.removeStorageSync(BINDING_TOKEN_KEY);
+  Taro.removeStorageSync("teacherRegistrationProof");
+  Taro.removeStorageSync("teacherInvitation");
   return result;
 }
 
@@ -58,6 +99,7 @@ export function hasTeacherBindingToken() {
 }
 
 export function resetTeacherWechatLogin() {
+  Taro.removeStorageSync("teacherRegistrationProof");
   Taro.removeStorageSync(BINDING_TOKEN_KEY);
   Taro.removeStorageSync(TOKEN_KEY);
 }
@@ -108,7 +150,9 @@ function request(path, options, token) {
 
 function responseData(response, fallback) {
   if (response.statusCode >= 400) {
-    throw new Error(apiErrorMessage(response, fallback));
+    const error = new Error(apiErrorMessage(response, fallback));
+    error.statusCode = response.statusCode;
+    throw error;
   }
   if (!response.data || response.data.data === undefined) {
     throw new Error("接口返回格式不正确");

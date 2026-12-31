@@ -1,7 +1,13 @@
 // @ts-nocheck
 import React, { useRef, useState } from "react";
 import { Input, Picker, Text, Textarea, View } from "@tarojs/components";
-import Taro, { useDidShow, usePullDownRefresh } from "@tarojs/taro";
+import { classLabel, summarizePickup } from "../../operation-summary";
+import Taro, {
+  useDidShow,
+  useLoad,
+  usePullDownRefresh,
+  useRouter,
+} from "@tarojs/taro";
 import { teacherRequest } from "../../api";
 import "./index.scss";
 
@@ -31,9 +37,31 @@ function emptyCheckout() {
   };
 }
 
+function pendingCheckouts(teacherId) {
+  const entries = Taro.getStorageSync("teacher-checkout:" + teacherId) || [];
+  if (!Array.isArray(entries))
+    throw new Error("本机交接记录无法读取，请联系管理员核对");
+  return entries;
+}
+
+function hasReceipt(record) {
+  return Boolean(
+    record?.id &&
+    record.teacher?.name &&
+    record.happenedAt &&
+    record.pickupPersonNameSnapshot,
+  );
+}
+
 export default function PickupPage() {
   const [data, setData] = useState(null);
+  const routeClassId = useRef(useRouter().params?.classId || "");
   const [activeClassId, setActiveClassId] = useState("");
+  useLoad((options) => {
+    if (options?.classId) routeClassId.current = options.classId;
+  });
+  const [pending, setPending] = useState([]);
+  const [receipt, setReceipt] = useState(null);
   const [loading, setLoading] = useState(true);
   const [actionId, setActionId] = useState("");
   const [error, setError] = useState("");
@@ -44,6 +72,22 @@ export default function PickupPage() {
   const loadingRef = useRef(false);
   const actionLockRef = useRef(false);
 
+  function closeCheckout() {
+    setCheckoutStudent(null);
+    setCheckout(emptyCheckout());
+  }
+
+  // Persist only opaque identifiers. Names, telephone numbers and notes stay off disk.
+  function remember(op, remove = false) {
+    const key = "teacher-checkout:" + data.teacherId;
+    const entries = pendingCheckouts(data.teacherId).filter(
+      (x) => x.operationId !== op.operationId,
+    );
+    if (!remove) entries.push(op);
+    Taro.setStorageSync(key, entries);
+    setPending(entries);
+  }
+
   async function load() {
     if (loadingRef.current) return;
     loadingRef.current = true;
@@ -51,11 +95,23 @@ export default function PickupPage() {
     setError("");
     try {
       const next = await teacherRequest("/teacher/pickup/today");
+      setSelectedStudentIds([]);
+      closeCheckout();
+      if (data?.teacherId !== next.teacherId) setReceipt(null);
+      setPending(pendingCheckouts(next.teacherId));
       setData(next);
-      if (!next.classes.some((item) => item.id === activeClassId)) {
-        setActiveClassId(next.classes[0]?.id || "");
+      const selectedId =
+        activeClassId || routeClassId.current || next.classes[0]?.id || "";
+      setActiveClassId(selectedId);
+      if (selectedId && !next.classes.some((item) => item.id === selectedId)) {
+        setError("原班级已不可用，请重新选择班级");
       }
+      return next;
     } catch (loadError) {
+      if ([401, 403, 404].includes(loadError?.statusCode)) setReceipt(null);
+      closeCheckout();
+      setData(null);
+      setSelectedStudentIds([]);
       setError(
         loadError instanceof Error ? loadError.message : "接送列表加载失败",
       );
@@ -66,8 +122,13 @@ export default function PickupPage() {
     }
   }
 
-  useDidShow(load);
-  usePullDownRefresh(load);
+  useDidShow(() => {
+    if (!actionLockRef.current) load();
+  });
+  usePullDownRefresh(() => {
+    if (!actionLockRef.current) load();
+    else Taro.stopPullDownRefresh();
+  });
 
   async function submitAction(student, action, body = {}) {
     if (actionLockRef.current) return false;
@@ -157,17 +218,81 @@ export default function PickupPage() {
   }
 
   function openCheckout(student) {
-    const first = student.pickupPeople?.[0];
+    if (actionLockRef.current || loadingRef.current || pendingFor(student))
+      return;
+    if (!data?.teacherId || !data?.date) {
+      setError("交接信息不完整，请刷新后核对");
+      return;
+    }
+    setReceipt(null);
     setCheckoutStudent(student);
-    setCheckout({
-      ...emptyCheckout(),
-      selectedPerson: first ? `${first.type}:${first.id}` : "",
-      mode: first ? "authorized" : "temporary",
-    });
+    setCheckout(emptyCheckout());
+  }
+
+  function pendingFor(student) {
+    return pending.find(
+      (op) =>
+        op.studentId === student.id &&
+        op.classId === activeClassId &&
+        op.date === data?.date,
+    );
+  }
+
+  async function receive(op, record, status) {
+    const name = classStudents.find((s) => s.id === op.studentId)?.name;
+    setReceipt({ op, record, status, name });
+    // A confirmed handoff must not be submitted again if the list refresh fails.
+    const next = await load();
+    if (!next || next.teacherId !== data.teacherId) return;
+    if (status !== "missing" && next?.date === op.date) {
+      const student = next.classes
+        .find((c) => c.id === op.classId)
+        ?.students.find((s) => s.id === op.studentId);
+      if (student && student.status !== "left") {
+        setError("交接已确认，名单尚未同步，请稍后再次查询。");
+        return;
+      }
+    }
+    try {
+      remember(op, true);
+    } catch {
+      setError("交接已核对，本机记录未清理，请刷新后再次查询。");
+    }
+  }
+
+  async function queryCheckout(op) {
+    if (actionLockRef.current || loadingRef.current) return;
+    actionLockRef.current = true;
+    setActionId("query:" + op.operationId);
+    try {
+      const result = await teacherRequest(
+        `/teacher/pickup/students/${encodeURIComponent(op.studentId)}/checkout-result?operationId=${encodeURIComponent(op.operationId)}&date=${encodeURIComponent(op.date)}&classId=${encodeURIComponent(op.classId)}`,
+      );
+      if (
+        !["confirmed", "other", "missing"].includes(result.status) ||
+        (result.status === "missing"
+          ? result.record !== null
+          : !hasReceipt(result.record))
+      ) {
+        throw new Error("请重新查询交接结果");
+      }
+      await receive(op, result.record, result.status);
+    } catch (error) {
+      setError(error?.message || "交接结果仍待确认，请稍后再次查询。");
+    } finally {
+      actionLockRef.current = false;
+      setActionId("");
+    }
   }
 
   async function confirmCheckout() {
-    if (!checkoutStudent || actionLockRef.current) return;
+    if (
+      !checkoutStudent ||
+      actionLockRef.current ||
+      loadingRef.current ||
+      pendingFor(checkoutStudent)
+    )
+      return;
     let body;
     if (checkout.mode === "authorized") {
       const [pickupPersonType, pickupPersonId] =
@@ -212,17 +337,55 @@ export default function PickupPage() {
       };
     }
 
-    const succeeded = await submitAction(checkoutStudent, "left", body);
-    if (succeeded) {
-      setCheckoutStudent(null);
-      setCheckout(emptyCheckout());
+    const op = {
+      studentId: checkoutStudent.id,
+      classId: activeClass.id,
+      date: data.date,
+      operationId: `leave_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+    };
+    try {
+      remember(op);
+    } catch {
+      Taro.showToast({
+        title: "无法保存核对编号，请检查本机存储",
+        icon: "none",
+      });
+      return;
+    }
+    actionLockRef.current = true;
+    setActionId(op.studentId + ":left");
+    const { studentId, ...context } = op;
+    closeCheckout();
+    try {
+      const record = await teacherRequest(
+        `/teacher/pickup/students/${encodeURIComponent(studentId)}/left`,
+        {
+          method: "POST",
+          data: { ...body, ...context },
+        },
+      );
+      if (!hasReceipt(record)) throw new Error("交接结果待确认");
+      await receive(op, record, "confirmed");
+    } catch (error) {
+      if ([400, 403, 404].includes(error?.statusCode)) {
+        await load();
+        try {
+          remember(op, true);
+        } catch {
+          /* query still available */
+        }
+        setError(error.message || "请刷新并重新核对接送人");
+      } else {
+        setError("未收到确认结果，请查询原交接记录，勿重复提交。");
+      }
+    } finally {
+      actionLockRef.current = false;
+      setActionId("");
     }
   }
 
-  const activeClass =
-    data?.classes?.find((item) => item.id === activeClassId) ||
-    data?.classes?.[0];
-  const summary = data?.summary || {};
+  const activeClass = data?.classes?.find((item) => item.id === activeClassId);
+  const summary = summarizePickup(activeClass?.students);
   const classStudents = activeClass?.students || [];
   const visibleStudents =
     statusFilter === "all"
@@ -240,6 +403,11 @@ export default function PickupPage() {
     batchStudents.every((student) => selectedStudentIds.includes(student.id));
 
   function changeClass(classId) {
+    if (actionLockRef.current || loadingRef.current) return;
+    closeCheckout();
+    setReceipt(null);
+    setStatusFilter("all");
+    setError("");
     setActiveClassId(classId);
     setSelectedStudentIds([]);
   }
@@ -274,13 +442,19 @@ export default function PickupPage() {
         null,
         h(Text, { className: "pickup-hero__eyebrow" }, data?.date || "今日"),
         h(Text, { className: "pickup-hero__title" }, "安全接送"),
-        h(Text, { className: "pickup-hero__hint" }, "每一步都留下清晰责任记录"),
+        h(
+          Text,
+          { className: "pickup-hero__hint" },
+          activeClass
+            ? `${classLabel(activeClass)} · ${summary.total} 人${summary.complete ? " · 今日交接完成" : summary.unresolved ? ` · ${summary.unresolved} 项异常待处理` : ""}`
+            : "每一步都留下清晰责任记录",
+        ),
       ),
       h(
         View,
         {
           className: "pickup-hero__refresh",
-          onClick: () => !loading && load(),
+          onClick: () => !loading && !actionLockRef.current && load(),
         },
         h(Text, null, loading ? "…" : "↻"),
       ),
@@ -291,17 +465,48 @@ export default function PickupPage() {
         summaryItem("已接到", summary.pickedUp || 0),
         summaryItem("托管中", summary.inCare || 0),
         summaryItem("已离店", summary.left || 0),
+        summaryItem("请假", summary.absent || 0),
       ),
     ),
+    receipt &&
+      receipt.op.classId === activeClassId &&
+      receipt.status !== "missing"
+      ? h(
+          View,
+          { className: "pickup-receipt" },
+          h(
+            Text,
+            { className: "pickup-receipt__title" },
+            `${receipt.op.date} · ${receipt.status === "other" ? "已有其他交接记录" : "已确认离店"}`,
+          ),
+          h(
+            Text,
+            null,
+            `${receipt.name || "学生"} · ${receipt.record.pickupPersonNameSnapshot}（${relationshipText(receipt.record.relationshipSnapshot)}）`,
+          ),
+          h(
+            Text,
+            null,
+            `${timeText(receipt.record.happenedAt)} · ${receipt.record.teacher.name} 经办${!data ? " · 名单待刷新" : ""}`,
+          ),
+        )
+      : null,
     error
       ? h(
           View,
           { className: "pickup-error" },
           h(Text, null, error),
-          h(Text, { className: "pickup-error__retry", onClick: load }, "重试"),
+          h(
+            Text,
+            {
+              className: "pickup-error__retry",
+              onClick: () => !actionLockRef.current && load(),
+            },
+            "刷新名单",
+          ),
         )
       : null,
-    data?.classes?.length > 1
+    data?.classes?.length > 0 && (data.classes.length > 1 || !activeClass)
       ? h(
           View,
           { className: "pickup-class-tabs" },
@@ -313,8 +518,45 @@ export default function PickupPage() {
                 className: `pickup-class-tab${item.id === activeClass?.id ? " pickup-class-tab--active" : ""}`,
                 onClick: () => changeClass(item.id),
               },
-              h(Text, null, item.name),
+              h(Text, null, classLabel(item)),
             ),
+          ),
+        )
+      : null,
+    pending
+      .filter(
+        (op) =>
+          op.classId === activeClassId &&
+          classStudents.some((s) => s.id === op.studentId),
+      )
+      .map((op) =>
+        h(
+          View,
+          {
+            key: op.operationId,
+            className: "pickup-receipt pickup-receipt--pending",
+          },
+          h(
+            Text,
+            { className: "pickup-receipt__title" },
+            `${classStudents.find((s) => s.id === op.studentId).name} · ${op.date} 交接待确认`,
+          ),
+          h(Text, null, "核对结果前不重复提交。"),
+          actionButton(
+            actionId === "query:" + op.operationId ? "查询中…" : "查询交接结果",
+            "secondary",
+            () => queryCheckout(op),
+          ),
+        ),
+      ),
+    receipt?.status === "missing" && receipt.op.classId === activeClassId
+      ? h(
+          View,
+          { className: "pickup-receipt pickup-receipt--pending" },
+          h(
+            Text,
+            null,
+            `${receipt.op.date} 未查到离店记录。${receipt.op.date === data?.date ? "请按刷新后的名单重新核对。" : "请联系管理人员核对历史交接。"}`,
           ),
         )
       : null,
@@ -470,13 +712,15 @@ export default function PickupPage() {
               ),
               batchStatus
                 ? null
-                : studentAction(
-                    student,
-                    actionId,
-                    submitAction,
-                    directArrival,
-                    openCheckout,
-                  ),
+                : pendingFor(student)
+                  ? h(Text, { className: "pickup-student__done" }, "交接待确认")
+                  : studentAction(
+                      student,
+                      actionId,
+                      submitAction,
+                      directArrival,
+                      openCheckout,
+                    ),
             ),
           )
         : h(
@@ -490,9 +734,10 @@ export default function PickupPage() {
           checkoutStudent,
           checkout,
           setCheckout,
-          () => setCheckoutStudent(null),
+          () => !actionLockRef.current && closeCheckout(),
           confirmCheckout,
           Boolean(actionId),
+          classLabel(activeClass),
         )
       : null,
   );
@@ -531,7 +776,19 @@ function studentAction(
   );
 }
 
-function checkoutPanel(student, form, setForm, onClose, onSubmit, submitting) {
+function checkoutPanel(
+  student,
+  form,
+  setForm,
+  onClose,
+  onSubmit,
+  submitting,
+  className,
+) {
+  const selected = student.pickupPeople?.find(
+    (person) => form.selectedPerson === person.type + ":" + person.id,
+  );
+  const disabled = submitting || (form.mode === "authorized" && !selected);
   const relationshipIndex = Math.max(
     0,
     relationshipOptions.findIndex(
@@ -539,7 +796,11 @@ function checkoutPanel(student, form, setForm, onClose, onSubmit, submitting) {
     ),
   );
   const update = (key, value) =>
-    setForm((current) => ({ ...current, [key]: value }));
+    setForm((current) =>
+      key === "mode"
+        ? { ...emptyCheckout(), mode: value }
+        : { ...current, [key]: value },
+    );
   return h(
     View,
     { className: "checkout-mask", onClick: onClose },
@@ -556,7 +817,11 @@ function checkoutPanel(student, form, setForm, onClose, onSubmit, submitting) {
           View,
           null,
           h(Text, { className: "checkout-panel__eyebrow" }, "离店交接确认"),
-          h(Text, { className: "checkout-panel__title" }, student.name),
+          h(
+            Text,
+            { className: "checkout-panel__title" },
+            `${className} · ${student.name}`,
+          ),
         ),
         h(Text, { className: "checkout-panel__close", onClick: onClose }, "×"),
       ),
@@ -597,7 +862,9 @@ function checkoutPanel(student, form, setForm, onClose, onSubmit, submitting) {
                       h(
                         Text,
                         { className: "checkout-person__phone" },
-                        person.phone || "未留电话",
+                        person.phone
+                          ? "手机尾号 " + person.phone.slice(-4)
+                          : "未留电话",
                       ),
                     ),
                   );
@@ -672,13 +939,29 @@ function checkoutPanel(student, form, setForm, onClose, onSubmit, submitting) {
             "⚠ 临时或异常接送会被醒目标记，并永久保留处理记录。",
           )
         : null,
+      selected
+        ? h(
+            View,
+            { className: "pickup-receipt" },
+            h(
+              Text,
+              null,
+              `${student.name} · ${selected.name}（${relationshipText(selected.relationship)}）接走`,
+            ),
+          )
+        : null,
       h(
         View,
         {
-          className: "checkout-submit",
-          onClick: () => !submitting && onSubmit(),
+          className:
+            "checkout-submit" + (disabled ? " checkout-submit--disabled" : ""),
+          onClick: () => !disabled && onSubmit(),
         },
-        h(Text, null, submitting ? "正在确认…" : "确认离店"),
+        h(
+          Text,
+          null,
+          submitting ? "正在确认…" : disabled ? "请选择现场接送人" : "确认离店",
+        ),
       ),
     ),
   );

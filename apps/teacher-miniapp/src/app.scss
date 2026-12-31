@@ -147,25 +147,6 @@ input {
   color: #b42318;
 }
 
-.notice-kind-switch {
-  display: flex;
-  gap: 12px;
-}
-
-.kind-button {
-  flex: 1;
-  margin: 0;
-  color: #456158;
-  background: #f3f5f3;
-  border: 1px solid #dce5e0;
-}
-
-.kind-button-active {
-  color: #ffffff;
-  background: #2f8064;
-  border-color: #2f8064;
-}
-
 .form-input,
 .form-textarea,
 .picker-field {
@@ -247,7 +228,7 @@ input {
   background: #e5f3ed;
 }
 
-.notice-kind-task {
+.notice-kind-important {
   color: #885712;
   background: #fff2d7;
 }

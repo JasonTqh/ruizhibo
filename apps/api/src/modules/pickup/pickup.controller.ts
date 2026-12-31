@@ -18,6 +18,7 @@ import {
   CreateAuthorizedPickupPersonDto,
   UpdateAuthorizedPickupPersonDto,
 } from "./dto/authorized-pickup-person.dto";
+import { CheckoutResultDto } from "./dto/checkout-result.dto";
 import { BatchPickupDto } from "./dto/batch-pickup.dto";
 import { LeaveStudentDto } from "./dto/leave-student.dto";
 import { ArriveStudentDto, PickupEventDto } from "./dto/pickup-event.dto";
@@ -64,6 +65,15 @@ export class TeacherPickupController {
     @Body() dto: ArriveStudentDto,
   ) {
     return this.pickupService.arrivedAtCenter(user.id, studentId, dto);
+  }
+
+  @Get("students/:studentId/checkout-result")
+  checkoutResult(
+    @CurrentUser() user: AuthUser,
+    @Param("studentId") studentId: string,
+    @Query() query: CheckoutResultDto,
+  ) {
+    return this.pickupService.checkoutResult(user.id, studentId, query);
   }
 
   @Post("students/:studentId/left")

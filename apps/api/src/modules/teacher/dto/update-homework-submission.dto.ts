@@ -1,7 +1,18 @@
 import { HomeworkStatus } from "@prisma/client";
-import { IsEnum, IsOptional, IsString, MaxLength } from "class-validator";
+import {
+  IsEnum,
+  IsInt,
+  IsOptional,
+  IsString,
+  MaxLength,
+  Min,
+} from "class-validator";
 
 export class UpdateHomeworkSubmissionDto {
+  @IsInt()
+  @Min(0)
+  revision!: number;
+
   @IsEnum(HomeworkStatus)
   status!: HomeworkStatus;
 

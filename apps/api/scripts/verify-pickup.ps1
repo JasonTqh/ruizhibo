@@ -204,6 +204,10 @@ try {
     phone = $teacherA.Body.data.phone
   } -ExpectedStatus 201
   $teacherAToken = $teacherALogin.Body.data.token
+  $teacherBToken = (Invoke-Api -Method "POST" -Path "/auth/dev-login" -Body @{
+    role = "teacher"
+    phone = $teacherB.Body.data.phone
+  } -ExpectedStatus 201).Body.data.token
   $parentALogin = Invoke-Api -Method "POST" -Path "/auth/dev-login" -Body @{
     role = "parent"
     phone = $parentA.Body.data.phone
@@ -311,11 +315,24 @@ try {
     arrivalMethod = "teacher_pickup"
   } -ExpectedStatus 409 | Out-Null
 
-  $left = Invoke-Api -Method "POST" -Path "/teacher/pickup/students/$($normalStudent.Body.data.id)/left" -Token $teacherAToken -Body @{
+  $checkoutPath = "/teacher/pickup/students/$($normalStudent.Body.data.id)"
+  $checkoutBody = @{
     status = "normal"
     pickupPersonType = "authorized_person"
     pickupPersonId = $authorized.Body.data.id
-  } -ExpectedStatus 201
+    operationId = [guid]::NewGuid().ToString("N")
+    classId = $classA.Body.data.id
+    date = $today.Body.data.date
+  }
+  $queryPath = "$checkoutPath/checkout-result?operationId=$($checkoutBody.operationId)&classId=$($checkoutBody.classId)&date=$($checkoutBody.date)"
+  $emptyResult = Invoke-Api -Method "GET" -Path $queryPath -Token $teacherAToken
+  Assert-True ($emptyResult.Body.data.status -eq "missing") "Unexpected checkout before submission"
+  $left = Invoke-Api -Method "POST" -Path "$checkoutPath/left" -Token $teacherAToken -Body $checkoutBody -ExpectedStatus 201
+  $receipt = Invoke-Api -Method "GET" -Path $queryPath -Token $teacherAToken
+  Assert-True ($receipt.Body.data.status -eq "confirmed" -and $receipt.Body.data.record.id -eq $left.Body.data.id) "Lost checkout response cannot be recovered"
+  Invoke-Api -Method "GET" -Path $queryPath -Token $teacherBToken -ExpectedStatus 404 | Out-Null
+  $retry = Invoke-Api -Method "POST" -Path "$checkoutPath/left" -Token $teacherAToken -Body $checkoutBody -ExpectedStatus 201
+  Assert-True ($retry.Body.data.id -eq $left.Body.data.id) "A retry returned a second checkout"
   Assert-True ($left.Body.data.type -eq "left_center") "Checkout fact was not saved"
   Assert-True ($left.Body.data.pickupPersonNameSnapshot -eq $authorized.Body.data.name) "Authorized pickup snapshot was not saved"
   Assert-True (-not [string]::IsNullOrWhiteSpace([string]$left.Body.data.attendanceEventId)) "Checkout did not link AttendanceEvent"
@@ -330,6 +347,7 @@ try {
   $parentToday = Invoke-Api -Method "GET" -Path "/parent/children/$($normalStudent.Body.data.id)/pickup/today" -Token $parentAToken
   Assert-True ($parentToday.Body.data.status -eq "left") "Parent today status did not reach left"
   Assert-True (@($parentToday.Body.data.events).Count -eq 3) "Parent did not receive the complete three-event chain"
+  Assert-True (-not ($parentToday.Body.data | ConvertTo-Json -Depth 10).Contains("checkoutOperationId")) "Parent saw internal operation identifiers"
   $parentHistory = Invoke-Api -Method "GET" -Path "/parent/children/$($normalStudent.Body.data.id)/pickup-records" -Token $parentAToken
   Assert-True (@($parentHistory.Body.data.items).Count -eq 3) "Parent pickup history is incomplete"
 

@@ -1,33 +1,45 @@
 // @ts-nocheck
 import React, { useMemo, useRef, useState } from "react";
 import { Button, Text, View } from "@tarojs/components";
-import Taro, { useDidShow } from "@tarojs/taro";
+import Taro, { useDidHide, useDidShow } from "@tarojs/taro";
 import { parentRequest } from "../../api";
+import {
+  communicationSummary,
+  loadNotices,
+  needsConfirmation,
+  noticeState,
+  saveReceipt,
+  syncCommunicationBadge,
+  takeCommunicationSection,
+} from "../../communication";
 import "./index.scss";
 
 const h = React.createElement;
 
 export default function MessagesPage() {
   const [activeSection, setActiveSection] = useState("notices");
-  const [notices, setNotices] = useState([]);
-  const [conversations, setConversations] = useState([]);
+  const [notices, setNotices] = useState(null);
+  const [conversations, setConversations] = useState(null);
   const [expandedReceiptIds, setExpandedReceiptIds] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [pendingAction, setPendingAction] = useState("");
-  const loadingRef = useRef(false);
+  const busy = useRef(false);
+  const pageVersion = useRef(0);
 
-  async function load(showLoading = true) {
-    if (loadingRef.current) return;
-    loadingRef.current = true;
-    if (showLoading) setLoading(true);
+  async function load() {
+    if (busy.current) return;
+    const version = pageVersion.current;
+    busy.current = true;
+    setLoading(true);
     setError("");
     try {
       const [noticeResult, conversationResult] = await Promise.allSettled([
-        parentRequest("/parent/notices"),
+        loadNotices(),
         parentRequest("/parent/conversations"),
       ]);
 
+      if (version !== pageVersion.current) return;
       const failedSections = [];
       let nextNotices = notices;
       let nextConversations = conversations;
@@ -35,7 +47,7 @@ export default function MessagesPage() {
         nextNotices = noticeResult.value;
         setNotices(nextNotices);
       } else {
-        failedSections.push("通知任务");
+        failedSections.push("家长通知");
       }
       if (conversationResult.status === "fulfilled") {
         nextConversations = conversationResult.value;
@@ -45,106 +57,80 @@ export default function MessagesPage() {
       }
       if (failedSections.length) {
         setError(`${failedSections.join("、")}加载失败，请重试。`);
+      } else {
+        syncCommunicationBadge(nextNotices, nextConversations);
       }
-      syncTabBarBadge(nextNotices, nextConversations);
     } finally {
-      if (showLoading) setLoading(false);
-      loadingRef.current = false;
+      if (version === pageVersion.current) {
+        setLoading(false);
+        busy.current = false;
+      }
     }
   }
 
   useDidShow(() => {
+    const target = takeCommunicationSection();
+    if (target) setActiveSection(target);
     load();
   });
+  useDidHide(() => {
+    pageVersion.current++;
+    busy.current = false;
+    setPendingAction("");
+  });
 
-  const pendingNoticeCount = useMemo(
-    () => notices.filter((receipt) => !receipt.confirmedAt).length,
-    [notices],
-  );
-  const unreadMessageCount = useMemo(
-    () =>
-      conversations.reduce(
-        (total, conversation) => total + Number(conversation.unreadCount || 0),
-        0,
-      ),
-    [conversations],
+  const { unread, pending, unreadMessages } = useMemo(
+    () => communicationSummary(notices ?? [], conversations ?? []),
+    [notices, conversations],
   );
 
-  function updateNotices(updater) {
-    setNotices((current) => {
-      const next = updater(current);
-      syncTabBarBadge(next, conversations);
-      return next;
-    });
-  }
-
-  async function toggleNotice(receipt) {
-    if (pendingAction) return;
-    if (expandedReceiptIds.includes(receipt.id)) {
-      setExpandedReceiptIds((current) => current.filter((id) => id !== receipt.id));
-      return;
-    }
-
-    if (!receipt.viewedAt) {
-      const actionKey = `${receipt.id}:view`;
-      setPendingAction(actionKey);
-      setError("");
-      try {
-        const updated = await parentRequest(`/parent/notice-receipts/${receipt.id}/view`, {
-          method: "POST",
-        });
-        updateNotices((current) =>
-          current.map((item) =>
-            item.id === receipt.id
-              ? {
-                  ...item,
-                  viewedAt: updated.viewedAt,
-                  confirmedAt: updated.confirmedAt,
-                  status: updated.confirmedAt ? "confirmed" : "viewed",
-                }
-              : item,
-          ),
-        );
-      } catch (viewError) {
-        setError(errorMessage(viewError, "通知标记为已查看失败，请重试。"));
-        return;
-      } finally {
-        setPendingAction("");
-      }
-    }
-
-    setExpandedReceiptIds((current) =>
-      current.includes(receipt.id) ? current : [...current, receipt.id],
-    );
-  }
-
-  async function confirmNotice(receipt) {
-    if (pendingAction || !receipt.viewedAt || receipt.confirmedAt) return;
-    const actionKey = `${receipt.id}:confirm`;
-    setPendingAction(actionKey);
+  async function recordReceipt(receipt, action) {
+    if (busy.current) return;
+    if (action === "confirm" && noticeState(receipt) !== "pending") return;
+    const version = pageVersion.current;
+    busy.current = true;
+    setPendingAction(`${receipt.id}:${action}`);
     setError("");
     try {
-      const updated = await parentRequest(`/parent/notice-receipts/${receipt.id}/confirm`, {
-        method: "POST",
-      });
-      updateNotices((current) =>
-        current.map((item) =>
-          item.id === receipt.id
-            ? {
-                ...item,
-                viewedAt: updated.viewedAt,
-                confirmedAt: updated.confirmedAt,
-                status: "confirmed",
-              }
-            : item,
-        ),
+      const updated = await saveReceipt(receipt.id, action);
+      if (version !== pageVersion.current) return;
+      const next = notices.map((item) =>
+        item.id === receipt.id
+          ? {
+              ...item,
+              viewedAt: updated.viewedAt,
+              confirmedAt: updated.confirmedAt,
+              status: updated.confirmedAt ? "confirmed" : "viewed",
+            }
+          : item,
       );
-      Taro.showToast({ title: "确认成功", icon: "success" });
-    } catch (confirmError) {
-      setError(errorMessage(confirmError, "确认失败，请重试。"));
+      setNotices(next);
+      if (conversations) syncCommunicationBadge(next, conversations);
+      if (action === "view") {
+        setExpandedReceiptIds((current) => [...current, receipt.id]);
+      } else {
+        Taro.showToast({ title: "已确认知晓", icon: "success" });
+      }
+    } catch (error) {
+      if (version === pageVersion.current) {
+        setError(errorMessage(error, action === "view" ? "查看失败，请重试。" : "确认失败，请重试。"));
+      }
     } finally {
-      setPendingAction("");
+      if (version === pageVersion.current) {
+        setPendingAction("");
+        busy.current = false;
+      }
     }
+  }
+
+  function toggleNotice(receipt) {
+    if (busy.current) return;
+    if (noticeState(receipt) === "unread") return recordReceipt(receipt, "view");
+    setExpandedReceiptIds((current) =>
+      current.includes(receipt.id)
+        ? current.filter((id) => id !== receipt.id)
+        : [...current, receipt.id],
+    );
   }
 
   function openConversation(conversation) {
@@ -162,32 +148,38 @@ export default function MessagesPage() {
       { className: "communication-hero" },
       h(Text, { className: "communication-eyebrow" }, "家校协同"),
       h(Text, { className: "communication-title" }, "通知与沟通"),
-      h(Text, { className: "communication-description" }, "集中处理老师发布的事项，并保持家校沟通畅通。"),
+      h(Text, { className: "communication-description" }, "普通通知查看即可。重要通知请在阅读后确认，确认仅代表已知晓。"),
       h(
         View,
         { className: "communication-summary" },
-        summaryItem(String(pendingNoticeCount), "待确认事项"),
+        summaryItem(notices ? String(unread.length) : "—", "未读通知"),
         h(View, { className: "communication-summary__divider" }),
-        summaryItem(String(unreadMessageCount), "未读消息"),
+        summaryItem(notices ? String(pending.length) : "—", "待确认通知"),
+        h(View, { className: "communication-summary__divider" }),
+        summaryItem(conversations ? String(unreadMessages) : "—", "未读消息"),
       ),
     ),
     h(
       View,
       { className: "communication-tabs" },
-      sectionButton("notices", "通知任务", pendingNoticeCount, activeSection, setActiveSection),
-      sectionButton("conversations", "家校会话", unreadMessageCount, activeSection, setActiveSection),
+      sectionButton("notices", "家长通知", unread.length + pending.length, activeSection, setActiveSection),
+      sectionButton("conversations", "家校会话", unreadMessages, activeSection, setActiveSection),
     ),
     h(
       View,
       { className: "communication-toolbar" },
-      h(Text, { className: "communication-toolbar__hint" }, loading ? "正在同步…" : "进入页面已自动刷新"),
+      h(
+        Text,
+        { className: "communication-toolbar__hint" },
+        loading ? "正在同步…" : error ? "同步未完成" : "进入页面已自动刷新",
+      ),
       h(
         Button,
         {
           className: "communication-refresh",
           size: "mini",
           loading,
-          disabled: loading,
+          disabled: loading || Boolean(pendingAction),
           onClick: () => load(),
         },
         "刷新",
@@ -205,31 +197,32 @@ export default function MessagesPage() {
       ? h(
           View,
           { className: "notice-list" },
-          loading && notices.length === 0
-            ? h(Text, { className: "communication-feedback" }, "正在加载通知与任务…")
+          loading && !notices?.length
+            ? h(Text, { className: "communication-feedback" }, "正在加载家长通知…")
             : null,
-          !loading && notices.length === 0
-            ? emptyState("通", "暂无通知或任务", "老师发布的新事项会显示在这里。")
+          !loading && notices?.length === 0
+            ? emptyState("通", "暂无家长通知", "老师发布的新通知会显示在这里。")
             : null,
-          notices.map((receipt) =>
+          notices?.map((receipt) =>
             renderNotice(receipt, {
-              expanded: expandedReceiptIds.includes(receipt.id),
+              expanded: Boolean(receipt.viewedAt) && expandedReceiptIds.includes(receipt.id),
+              loading,
               pendingAction,
               onToggle: toggleNotice,
-              onConfirm: confirmNotice,
+              onConfirm: (item) => recordReceipt(item, "confirm"),
             }),
           ),
         )
       : h(
           View,
           { className: "parent-conversation-list" },
-          loading && conversations.length === 0
+          loading && !conversations?.length
             ? h(Text, { className: "communication-feedback" }, "正在加载家校会话…")
             : null,
-          !loading && conversations.length === 0
+          !loading && conversations?.length === 0
             ? emptyState("聊", "暂无家校会话", "完成孩子绑定后，可在这里联系班级老师。")
             : null,
-          conversations.map((conversation) =>
+          conversations?.map((conversation) =>
             renderConversation(conversation, () => openConversation(conversation)),
           ),
         ),
@@ -262,23 +255,26 @@ function sectionButton(key, label, count, activeSection, setActiveSection) {
 
 function renderNotice(receipt, actions) {
   const notice = receipt.notice || {};
-  const isTask = notice.kind === "task";
-  const status = receipt.confirmedAt ? "已确认" : receipt.viewedAt ? "待确认" : "未查看";
+  const important = needsConfirmation(receipt);
+  const kind = notice.kind === "task" ? "历史任务" : important ? "重要通知" : "普通通知";
+  const state = noticeState(receipt);
+  const status = { unread: "未读", pending: "待确认", viewed: "已查看", confirmed: "已确认" }[state];
+  const tone = state === "unread" ? "new" : state === "pending" ? "pending" : "done";
   const viewing = actions.pendingAction === `${receipt.id}:view`;
   const confirming = actions.pendingAction === `${receipt.id}:confirm`;
   return h(
     View,
     {
-      className: `parent-notice-card${receipt.confirmedAt ? " parent-notice-card--done" : ""}`,
+      className: `parent-notice-card${tone === "done" ? " parent-notice-card--done" : ""}`,
       key: receipt.id,
     },
     h(
       View,
       { className: "parent-notice-card__top" },
-      h(Text, { className: `parent-notice-kind${isTask ? " parent-notice-kind--task" : ""}` }, isTask ? "任务" : "通知"),
-      h(Text, { className: `parent-notice-status parent-notice-status--${receipt.confirmedAt ? "done" : receipt.viewedAt ? "pending" : "new"}` }, status),
+      h(Text, { className: `parent-notice-kind${important ? " parent-notice-kind--important" : ""}` }, kind),
+      h(Text, { className: `parent-notice-status parent-notice-status--${tone}` }, status),
     ),
-    h(Text, { className: "parent-notice-title" }, notice.title || "未命名事项"),
+    h(Text, { className: "parent-notice-title" }, notice.title || "未命名通知"),
     h(
       Text,
       { className: "parent-notice-source" },
@@ -308,22 +304,22 @@ function renderNotice(receipt, actions) {
           className: "parent-notice-button",
           size: "mini",
           loading: viewing,
-          disabled: Boolean(actions.pendingAction),
+          disabled: actions.loading || Boolean(actions.pendingAction),
           onClick: () => actions.onToggle(receipt),
         },
-        actions.expanded ? "收起" : receipt.viewedAt ? "查看详情" : "查看并标记已读",
+        actions.expanded ? "收起" : "查看详情",
       ),
-      actions.expanded && receipt.viewedAt && !receipt.confirmedAt
+      actions.expanded && state === "pending"
         ? h(
             Button,
             {
               className: "parent-notice-button parent-notice-button--primary",
               size: "mini",
               loading: confirming,
-              disabled: Boolean(actions.pendingAction),
+              disabled: actions.loading || Boolean(actions.pendingAction),
               onClick: () => actions.onConfirm(receipt),
             },
-            isTask ? "确认任务" : "确认已知晓",
+            "确认已知晓",
           )
         : null,
     ),
@@ -372,19 +368,6 @@ function emptyState(icon, title, description) {
     h(Text, { className: "communication-empty__title" }, title),
     h(Text, { className: "communication-empty__text" }, description),
   );
-}
-
-function syncTabBarBadge(noticeItems, conversationItems) {
-  const pending = noticeItems.filter((item) => !item.confirmedAt).length;
-  const unread = conversationItems.reduce(
-    (total, item) => total + Number(item.unreadCount || 0),
-    0,
-  );
-  const total = pending + unread;
-  const task = total
-    ? Taro.setTabBarBadge({ index: 2, text: total > 99 ? "99+" : String(total) })
-    : Taro.removeTabBarBadge({ index: 2 });
-  Promise.resolve(task).catch(() => undefined);
 }
 
 function formatDate(value) {

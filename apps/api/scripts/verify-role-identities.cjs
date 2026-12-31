@@ -239,7 +239,7 @@ test(
     await t.test(
       "a parent token cannot access teacher or administrator routes",
       async () => {
-        const guard = new AuthGuard(jwt, prisma);
+        const guard = new AuthGuard(jwt, prisma, new Reflector());
         const roles = new RolesGuard(new Reflector());
         const request = {
           headers: {

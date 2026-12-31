@@ -16,3 +16,8 @@ uploads
 apps/api/uploads
 tmp
 temp
+.local-trial
+outputs
+backups
+.pnpm-store
+**/.env.*

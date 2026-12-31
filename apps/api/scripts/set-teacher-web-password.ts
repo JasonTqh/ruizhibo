@@ -35,7 +35,7 @@ async function main() {
   if (!teacher) throw new Error("Teacher user was not found");
   if (
     teacher.status !== UserStatus.active ||
-    teacher.employmentStatus !== TeacherEmploymentStatus.employed
+    teacher.employmentStatus === TeacherEmploymentStatus.resigned
   ) {
     throw new Error("Teacher user is disabled or has resigned");
   }
